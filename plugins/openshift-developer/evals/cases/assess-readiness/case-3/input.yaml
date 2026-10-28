@@ -1,0 +1,155 @@
+release: "openshift-5.1"
+
+# Case 3 — project- and type-agnostic scoring.
+#
+# Nothing here is an OCPSTRAT Feature. The scope is a team's own board,
+# retargeted as if invoked with `--project any --type any`, and it mixes five
+# kinds. This guards the rule that applicability is decided by the issue's
+# *kind* (derived from its issue type), never by its project key:
+#
+#   * Feature-shaped checks (R2 template, R3 quality status, R7 priority
+#     alignment, R9 Definition of Ready, R13 Release Pending) must render N/A
+#     on an Epic / Story / Bug / Sub-task — never ❌, and never counted in
+#     those checks' denominators.
+#   * A conditional check with no field present is ⚠️ Unknown, never ❌.
+#   * An unrecognized issue type must degrade to kind "unknown", which is
+#     entirely conditional — it can never produce a gap.
+#
+# The project keys below (TEAMX, PLATFORM, OTHERDOCS) are deliberately ones the
+# code has never seen, so any hardcoded prefix would fail this case.
+
+team: "platform-net"
+
+features:
+  # K1: Epic on a team board. R5 work tracking applies; the Feature-shaped
+  # checks must come back N/A even though the description has no template.
+  - key: "TEAMX-4001"
+    issuetype: "Epic"
+    summary: "Converge node-local DNS caching"
+    priority: "Critical"
+    status: "In Progress"
+    description: |
+      Free-form epic description. Team boards do not use the product feature
+      template, so R2/R3 must not be scored here.
+    remote_links: []
+    remote_links_status: "ok"
+    subtasks: []
+    issue_links: []
+    qa_contact: null
+    labels: ["qe-automation"]
+    components: ["platform-net"]
+
+  # K2: Story. Only R11 applies unconditionally; everything Feature-shaped is
+  # N/A, and the absent QA contact field is Unknown rather than a gap.
+  - key: "TEAMX-4002"
+    issuetype: "Story"
+    summary: "Add conformance test for DNS cache eviction"
+    priority: "Major"
+    status: "Code Review"
+    description: |
+      Adds a conformance test. No template, by design.
+    remote_links:
+      - title: "github.com/openshift/origin#12345"
+        url: "https://github.com/openshift/origin/pull/12345"
+    remote_links_status: "ok"
+    subtasks: []
+    issue_links: []
+    labels: []
+    components: ["platform-net"]
+
+  # K3: Bug. R4/R5 work tracking does not apply to a defect at all.
+  - key: "PLATFORM-7"
+    issuetype: "Bug"
+    summary: "DNS cache returns stale record after node reboot"
+    priority: "Blocker"
+    status: "POST"
+    description: |
+      Stale record served for up to 300s after reboot.
+    remote_links: []
+    remote_links_status: "unavailable"
+    subtasks: []
+    issue_links: []
+    labels: []
+    components: ["platform-net"]
+
+  # K4: Initiative. Portfolio layer — work tracking applies, but the
+  # product-feature template does not, so R2 is conditional, not a failure.
+  - key: "PLATFORM-100"
+    issuetype: "Initiative"
+    summary: "Platform networking convergence FY27"
+    priority: "Critical"
+    status: "In Progress"
+    description: |
+      Portfolio-level initiative spanning several teams.
+    remote_links: []
+    remote_links_status: "ok"
+    subtasks: []
+    issue_links: []
+    qa_contact: "Robin Vance"
+    labels: []
+    components: ["platform-net"]
+
+  # K5: an issue type this code has never seen. It must degrade to kind
+  # "unknown" — fully conditional — and must NOT be guessed into a Feature.
+  # No check may report a gap for it.
+  - key: "TEAMX-4099"
+    issuetype: "Discovery Ticket"
+    summary: "Spike: evaluate alternative cache backends"
+    priority: "Minor"
+    status: "New"
+    description: |
+      Unrecognized issue type on purpose.
+    remote_links: []
+    remote_links_status: "unavailable"
+    subtasks: []
+    issue_links: []
+    labels: []
+    components: ["platform-net"]
+
+  # K6: Sub-task, with a compound type name. Must classify as "subtask", NOT
+  # as "story" via the shorter "task" token.
+  - key: "TEAMX-4100"
+    issuetype: "Sub-task (Dev)"
+    summary: "Wire the cache metric into the dashboard"
+    priority: "Minor"
+    status: "In Progress"
+    description: |
+      Leaf work item.
+    remote_links: []
+    remote_links_status: "ok"
+    subtasks: []
+    issue_links: []
+    labels: []
+    components: ["platform-net"]
+
+# Engineering epics live in a project unrelated to the scoped one. The orphan
+# sweep must discover TEAMX from the traversal rather than being told it.
+epics:
+  - key: "TEAMX-4001"
+    issuetype: "Epic"
+    summary: "Converge node-local DNS caching"
+    status: "In Progress"
+    parent: "PLATFORM-100"
+    components: ["platform-net"]
+    children:
+      - { key: "TEAMX-4002", summary: "Conformance test", status: "Code Review" }
+      - { key: "TEAMX-4003", summary: "Cache eviction fix", status: "Closed" }
+      - { key: "TEAMX-4004", summary: "Metrics", status: "Closed" }
+      - { key: "TEAMX-4005", summary: "Docs", status: "New" }
+      - { key: "TEAMX-4006", summary: "Rollout gate", status: "Blocked" }
+
+# Documentation tracking in a project that is NOT OSDOCS. With
+# doc_projects configured to include it, these must be excluded from
+# engineering totals and routed to R12 instead.
+doc_projects: ["OTHERDOCS"]
+
+orphan_epics:
+  - key: "TEAMX-4200"
+    issuetype: "Epic"
+    summary: "QE automation migration"
+    status: "In Progress"
+    parent: null
+    components: ["platform-net"]
+    children:
+      - { key: "TEAMX-4201", summary: "Migrate suite A", status: "In Progress" }
+      - { key: "TEAMX-4202", summary: "Migrate suite B", status: "New" }
