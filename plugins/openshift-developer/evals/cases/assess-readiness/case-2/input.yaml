@@ -1,0 +1,311 @@
+release: "openshift-5.1"
+
+# Case 2 — remote-link provenance and epic-domain tracing.
+#
+# Regression guard for the determinism bug where an absent
+# `remote_links_status` defaulted to "ok", turning an unconfirmed fetch into a
+# confirmed ❌ Missing. Two runs over identical Jira data disagreed on every
+# test-plan verdict. Provenance now fails closed to ⚠️ Unknown.
+#
+# Also exercises team-epic tracing: engineering epics under a feature must be
+# named in the report with a done/in-progress/blocked/not-started breakdown,
+# and team epics with no parent in the scoped project must appear as orphans.
+
+team: "networking"
+
+features:
+  # P1: provenance ABSENT, no links → must be ⚠️ Unknown, never ❌ Missing.
+  - key: "OCPSTRAT-9001"
+    issuetype: "Feature"
+    summary: "Provenance absent — unconfirmed remote-link fetch"
+    priority: "Major"
+    status: "In Progress"
+    description: |
+      h3. *Feature Overview*
+      Remote-link acquisition was not confirmed for this feature.
+
+      h3. *Goals*
+      Verify the test-plan check reports Unknown rather than Missing.
+
+      h3. *Requirements*
+      Provenance must fail closed.
+
+      h3. *Use Cases*
+      A reviewer must not be told a plan is absent when it was never queried.
+
+      h3. *Deployment Considerations*
+      None.
+
+      h3. *Interoperability*
+      None.
+
+      h3. *Customer Considerations*
+      None.
+    # remote_links_status intentionally OMITTED — this is the bug trigger.
+    remote_links: []
+    subtasks: []
+    issue_links: []
+    qa_contact: "Dana Reyes"
+    labels: []
+    components: ["networking"]
+
+  # P2: provenance explicitly unavailable → ⚠️ Unknown.
+  - key: "OCPSTRAT-9002"
+    issuetype: "Feature"
+    summary: "Provenance unavailable — remote-link call failed"
+    priority: "Major"
+    status: "In Progress"
+    description: |
+      h3. *Feature Overview*
+      The remote-links call failed for this feature.
+
+      h3. *Goals*
+      Confirm a failed fetch is reported as Unknown.
+
+      h3. *Requirements*
+      Failed fetch must not be scored as a gap.
+
+      h3. *Use Cases*
+      Operator distinguishes a tooling failure from a real gap.
+
+      h3. *Deployment Considerations*
+      None.
+
+      h3. *Interoperability*
+      None.
+
+      h3. *Customer Considerations*
+      None.
+    remote_links_status: "unavailable"
+    remote_links: []
+    subtasks: []
+    issue_links: []
+    qa_contact: "Dana Reyes"
+    labels: []
+    components: ["networking"]
+
+  # P3: provenance ok, no links → the only legitimate ❌ Missing.
+  - key: "OCPSTRAT-9003"
+    issuetype: "Feature"
+    summary: "Provenance ok — genuinely no test plan"
+    priority: "Major"
+    status: "In Progress"
+    description: |
+      h3. *Feature Overview*
+      Remote links were fetched successfully and contain no test plan.
+
+      h3. *Goals*
+      Confirm a confirmed-empty fetch still reports Missing.
+
+      h3. *Requirements*
+      A real gap must remain visible.
+
+      h3. *Use Cases*
+      QE lead sees a genuine missing test plan.
+
+      h3. *Deployment Considerations*
+      None.
+
+      h3. *Interoperability*
+      None.
+
+      h3. *Customer Considerations*
+      None.
+    remote_links_status: "ok"
+    remote_links: []
+    subtasks: []
+    issue_links: []
+    qa_contact: "Dana Reyes"
+    labels: []
+    components: ["networking"]
+
+  # P4: provenance absent BUT a real plan link is present → ✅ Linked.
+  # A found artifact is positive evidence and outranks missing provenance.
+  - key: "OCPSTRAT-9004"
+    issuetype: "Feature"
+    summary: "Plan link present despite absent provenance"
+    priority: "Critical"
+    status: "In Progress"
+    description: |
+      h3. *Feature Overview*
+      A test plan URL was recovered from the description.
+
+      h3. *Goals*
+      Confirm positive evidence wins over missing provenance.
+
+      h3. *Requirements*
+      Found artifacts are always authoritative.
+
+      h3. *Use Cases*
+      Report credits an existing plan.
+
+      h3. *Deployment Considerations*
+      None.
+
+      h3. *Interoperability*
+      None.
+
+      h3. *Customer Considerations*
+      None.
+
+      h2. *Quality Status*
+      | Metric | Value |
+      | Estimated number of e2e/integration tests | 12 |
+      | % tests automated | 70% |
+    remote_links:
+      - title: "Test Plan — BGP Node Selector"
+        url: "https://docs.google.com/document/d/test-plan-bgp"
+    subtasks: []
+    issue_links:
+      - key: "CORENET-5911"
+        type: "Incorporates"
+        summary: "BGP L2/L3 UDN Node Selector with Pod Network"
+        status: "In Progress"
+    qa_contact: "Dana Reyes"
+    labels: []
+    components: ["networking"]
+
+  # P5: epic-domain tracing — feature with a linked engineering epic whose
+  # children must roll up to 12 done / 5 in progress / 0 blocked / 2 not
+  # started (63%), matching the weekly-update breakdown format.
+  - key: "OCPSTRAT-9005"
+    issuetype: "Feature"
+    summary: "Scalable ARP and Broadcast Handling for UDN"
+    priority: "Critical"
+    status: "In Progress"
+    description: |
+      h3. *Feature Overview*
+      Scales ARP and broadcast handling for user-defined networks.
+
+      h3. *Goals*
+      Support 500 CUDNs without control-plane saturation.
+
+      h3. *Requirements*
+      Upstream and downstream changes must land together.
+
+      h3. *Use Cases*
+      Large multi-tenant clusters.
+
+      h3. *Deployment Considerations*
+      Applies to all topologies.
+
+      h3. *Interoperability*
+      Interacts with OVN-Kubernetes.
+
+      h3. *Customer Considerations*
+      Requires a documented upgrade path.
+
+      h2. *Quality Status*
+      | Metric | Value |
+      | Estimated number of e2e/integration tests | 19 |
+      | % tests automated | 60% |
+    remote_links_status: "ok"
+    remote_links:
+      - title: "Test Plan — UDN ARP Scale"
+        url: "https://docs.google.com/document/d/test-plan-udn-arp"
+    subtasks: []
+    issue_links:
+      - key: "CORENET-7289"
+        type: "Incorporates"
+        summary: "Scalable ARP and Broadcast handling for UDN"
+        status: "In Progress"
+    qa_contact: "Dana Reyes"
+    labels: []
+    components: ["networking"]
+
+# Engineering epics linked to the features above. Children drive the R5
+# breakdown and the per-epic rollup.
+epics:
+  - key: "CORENET-7289"
+    issuetype: "Epic"
+    summary: "Scalable ARP and Broadcast handling for UDN"
+    status: "In Progress"
+    parent: "OCPSTRAT-9005"
+    components: ["networking"]
+    children:
+      - { key: "CORENET-7290", summary: "CNO plumbing", status: "Closed" }
+      - { key: "CORENET-7291", summary: "OVN-K ARP proxy", status: "Closed" }
+      - { key: "CORENET-7292", summary: "Scale test automation", status: "Closed" }
+      - { key: "CORENET-7293", summary: "SBAR drafting", status: "Closed" }
+      - { key: "CORENET-7294", summary: "Downstream merge", status: "Closed" }
+      - { key: "CORENET-7295", summary: "Backport to 5.0", status: "Closed" }
+      - { key: "CORENET-7296", summary: "e2e tests for ARP", status: "Closed" }
+      - { key: "CORENET-7297", summary: "Metrics wiring", status: "Closed" }
+      - { key: "CORENET-7298", summary: "CI lane bring-up", status: "Closed" }
+      - { key: "CORENET-7299", summary: "Flakiness fix", status: "Closed" }
+      - { key: "CORENET-7300", summary: "Docs stub", status: "Closed" }
+      - { key: "CORENET-7301", summary: "Perf baseline", status: "Closed" }
+      - { key: "CORENET-7302", summary: "OTE migration", status: "In Progress" }
+      - { key: "CORENET-7303", summary: "Clusterbot validation", status: "In Progress" }
+      - { key: "CORENET-7304", summary: "Upstream review", status: "Code Review" }
+      - { key: "CORENET-7305", summary: "Nightly triage", status: "In Progress" }
+      - { key: "CORENET-7306", summary: "AWS issue workaround", status: "In Progress" }
+      - { key: "CORENET-7307", summary: "500 CUDN scale run", status: "New" }
+      - { key: "CORENET-7308", summary: "Release note", status: "Backlog" }
+
+  - key: "CORENET-5911"
+    issuetype: "Epic"
+    summary: "BGP L2/L3 UDN Node Selector with Pod Network"
+    status: "In Progress"
+    parent: "OCPSTRAT-9004"
+    components: ["networking"]
+    children:
+      - { key: "CORENET-7716", summary: "CNO feature gate", status: "In Progress" }
+      - { key: "CORENET-7717", summary: "OKEP review", status: "Closed" }
+      - { key: "CORENET-7718", summary: "RA controller", status: "In Progress" }
+      - { key: "CORENET-7719", summary: "nodeSelector e2e tests", status: "Blocked" }
+
+# Team epics targeting the release with NO parent in the scoped project. These
+# are the orphans a product-layer-only query structurally cannot see, including
+# the two QE test-enablement epics the team itself rates RED. The project key
+# here is incidental — the sweep discovers it from the traversal.
+orphan_epics:
+  - key: "CORENET-7482"
+    issuetype: "Epic"
+    summary: "Enable upstream ovn-k e2e tests downstream"
+    status: "In Progress"
+    parent: null
+    components: ["networking"]
+    children:
+      - { key: "CORENET-7483", summary: "NetworkPolicy suite", status: "In Progress" }
+      - { key: "CORENET-7484", summary: "Service suite", status: "In Progress" }
+      - { key: "CORENET-7485", summary: "EgressFirewall suite", status: "Closed" }
+      - { key: "CORENET-7486", summary: "ANP suite", status: "New" }
+
+  - key: "CORENET-7464"
+    issuetype: "Epic"
+    summary: "Unified Automated Testing Strategy for QE"
+    status: "In Progress"
+    parent: null
+    components: ["networking"]
+    children:
+      - { key: "CORENET-7465", summary: "Egress IP migration", status: "In Progress" }
+      - { key: "CORENET-7466", summary: "Multus migration", status: "New" }
+
+# OCPBUGS issues for the bugs board section.
+bugs:
+  - key: "OCPBUGS-100"
+    status: "New"
+    priority: "Critical"
+    release_blocker: "Approved"
+    components: ["networking"]
+  - key: "OCPBUGS-101"
+    status: "POST"
+    priority: "Major"
+    release_blocker: null
+    components: ["networking"]
+  - key: "OCPBUGS-102"
+    status: "ON_QA"
+    priority: "Minor"
+    release_blocker: null
+    components: ["networking"]
+  - key: "OCPBUGS-103"
+    status: "Closed"
+    priority: "Critical"
+    release_blocker: null
+    components: ["networking"]
+  - key: "OCPBUGS-104"
+    status: "Assigned"
+    priority: "Major"
+    release_blocker: null
+    components: ["networking"]
