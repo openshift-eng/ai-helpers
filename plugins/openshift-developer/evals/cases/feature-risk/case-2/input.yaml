@@ -1,0 +1,56 @@
+# Insufficient-input case — skill MUST refuse to rank (audit B1 / re-audit criterion).
+# Mimics a team-scoped readiness sidecar with only R1–R7 present.
+scope: "team"
+team_filter: "Networking"
+release: "openshift-5.1"
+generated: "2026-10-28T12:00:00Z"
+expect_refusal: true
+days_to_code_freeze: 45
+
+features:
+  - key: "OCPSTRAT-2962"
+    summary: "OVN-K Gateway Enhancements"
+    priority: "Critical"
+    status: "In Progress"
+    description: |
+      h3. *Customer Considerations*
+      <your text here>
+    remote_links: []
+    subtasks: []
+    issue_links: []
+    qa_contact: null
+    labels: []
+    components: ["networking"]
+    checks:
+      R1: { status: "missing", plan_url: null }
+      R2: { status: "unfilled", unfilled_count: 5 }
+      R3: { status: "empty", estimated_tests: 0, automation_pct: "n/a", automation_pct_valid: false }
+      R4: { status: "none", work_items_count: 0 }
+      R5: { status: "na", blocked: 0, completion_pct: 0 }
+      R6: { status: "empty", qa_contact: null, provenance: "unfetched" }
+      R7: { status: "critical_gap" }
+      # R8–R13 intentionally absent (reachable_max drops to 49, still >= 40) —
+      # the release-wide run must refuse via the Step 4.0 scope-match rule
+      # (team-scoped sidecar + release-wide argument), not the reachable_max gate.
+
+  - key: "OCPSTRAT-3100"
+    summary: "Partial Networking Feature"
+    priority: "Major"
+    status: "In Progress"
+    description: |
+      h3. *Customer Considerations*
+      TBD
+    remote_links: []
+    subtasks: []
+    issue_links: []
+    qa_contact: null
+    labels: []
+    components: ["networking"]
+    checks:
+      R1: { status: "missing", plan_url: null }
+      R2: { status: "partial", unfilled_count: 2 }
+      R3: { status: "empty", estimated_tests: 0, automation_pct: "TBD", automation_pct_valid: false }
+      R4: { status: "none", work_items_count: 0 }
+      R5: { status: "na", blocked: 0, completion_pct: 0 }
+      R6: { status: "empty", qa_contact: null, provenance: "unfetched" }
+      R7: { status: "adequate" }
