@@ -1,0 +1,345 @@
+scope: "release"
+generated: "2026-11-20T12:00:00Z"
+release: "openshift-5.1"
+# Hermetic override so F4 is deterministic regardless of calendar date.
+# 45 > 30 → F4 does not fire for zero-PR features in this case.
+days_to_code_freeze: 45
+
+features:
+  # ── Feature 1: Critical + no plan — must classify critical (with F1) ──
+  # raw F1+F3+F5+F6+F10+F11+F13+F14 = 42; after group caps risk_score ≈ 36 → critical
+  - key: "OCPSTRAT-2962"
+    summary: "OVN-K Gateway Enhancements"
+    priority: "Critical"
+    status: "In Progress"
+    description: |
+      h3. *Feature Overview*
+      <your text here>
+
+      h3. *Goals*
+      <your text here>
+
+      h3. *Requirements*
+      <your text here>
+
+      h3. *Use Cases*
+      <your text here>
+
+      h3. *Deployment Considerations*
+      | Topology | Applicable |
+      |  |  |
+      |  |  |
+
+      h3. *Interoperability Considerations*
+      <your text here>
+
+      h3. *Customer Considerations*
+      <your text here>
+
+      h2. *Quality Status*
+      | Metric | Value |
+      | Estimated number of e2e/integration tests | 0 |
+      | % tests automated | n/a |
+    remote_links: []
+    subtasks: []
+    issue_links: []
+    qa_contact: null
+    labels: []
+    components: ["networking"]
+    drift_score: null
+    ci_visibility: "unknown"
+    checks:
+      R1: { status: "missing", plan_url: null }
+      R2: { status: "unfilled", unfilled_count: 5 }
+      R3: { status: "empty", estimated_tests: 0, automation_pct: "n/a", automation_pct_valid: false }
+      R4: { status: "none", work_items_count: 0 }
+      R5: { status: "na", blocked: 0, completion_pct: 0 }
+      R6: { status: "empty", qa_contact: null }
+      R7: { status: "critical_gap" }
+      R8: { status: "none", quality_work_items_count: 0 }
+      R9: { status: "not_met" }
+      R10: { status: "unknown" }
+      R11: { status: "no_prs", pr_count: 0 }
+      R12: { status: "missing" }
+      R13: { status: "na" }
+
+  # ── Feature 2: Fully ready — must score < 6 (Low Risk) ──
+  - key: "OCPSTRAT-3444"
+    summary: "Enhanced Pod Security Admission"
+    priority: "Major"
+    status: "In Progress"
+    description: |
+      h3. *Feature Overview*
+      Enhanced Pod Security Admission provides improved security defaults for workloads
+      running on OpenShift clusters, ensuring compliance with industry standards.
+
+      h3. *Goals*
+      - Enforce baseline security profiles by default
+      - Provide clear upgrade path from legacy SCCs
+      - Minimize disruption to existing workloads
+
+      h3. *Requirements*
+      h4. Functional Requirements
+      - PSA labels applied to all new namespaces
+      - Warnings emitted for non-compliant pods
+
+      h4. Testing and Validation Requirements
+      - Validate upgrade and rollback behavior
+      - Verify PSA label enforcement on new namespaces
+
+      h4. Non-Functional Requirements
+      - No measurable performance regression on pod admission latency
+
+      h4. Operational Requirements
+      - Metrics exposed for policy violations
+
+      h3. *Use Cases*
+      - Cluster administrator enables restricted profile for production namespace
+
+      h3. *Deployment Considerations*
+      | Topology | Applicable |
+      | Self-managed, classic, multi-node | Yes |
+      | Managed, HCP | Yes |
+      | SNO | Yes |
+      | Restricted network | Yes |
+
+      h3. *Interoperability Considerations*
+      - Must coexist with NetworkPolicy enforcement
+
+      h3. *Customer Considerations*
+      - Migration guide required for customers using legacy SCCs
+
+      h2. *Quality Status*
+      | Metric | Value |
+      | Estimated number of e2e/integration tests | 14 |
+      | % tests automated | 80% |
+    remote_links:
+      - title: "Test Plan — Pod Security Admission"
+        url: "https://docs.google.com/document/d/test-plan-psa"
+      - title: "Enhancement Proposal"
+        url: "https://github.com/openshift/enhancements/pull/1234"
+      - title: "PR: PSA label enforcement"
+        url: "https://github.com/openshift/kubernetes/pull/5001"
+      - title: "Documentation — PSA Migration Guide"
+        url: "https://docs.openshift.com/container-platform/latest/security/psa.html"
+    subtasks:
+      - key: "OCPBUGS-9001"
+        summary: "Implement PSA label controller"
+        status: "Closed"
+        labels: []
+        components: ["kube-apiserver"]
+      - key: "OCPBUGS-9002"
+        summary: "QE: e2e tests for PSA enforcement"
+        status: "Closed"
+        labels: ["qe", "test-plan"]
+        components: ["QE"]
+    issue_links:
+      - key: "OSDOCS-1001"
+        type: "Story"
+        summary: "PSA documentation update"
+        status: "Closed"
+    qa_contact: "Alice Johnson"
+    labels: ["security", "psa"]
+    components: ["kube-apiserver"]
+    drift_score: null
+    ci_visibility: "visible"
+    checks:
+      R1: { status: "linked", plan_url: "https://docs.google.com/document/d/test-plan-psa" }
+      R2: { status: "filled", unfilled_count: 0 }
+      R3: { status: "has_numbers", estimated_tests: 14, automation_pct: "80%", automation_pct_valid: true }
+      R4: { status: "found", work_items_count: 2 }
+      R5: { status: "done", blocked: 0, completion_pct: 100 }
+      R6: { status: "assigned", qa_contact: "Alice Johnson" }
+      R7: { status: "adequate" }
+      R8: { status: "found", quality_work_items_count: 1 }
+      R9: { status: "met" }
+      R10: { status: "visible" }
+      R11: { status: "evidence_present", pr_count: 1 }
+      R12: { status: "exists" }
+      R13: { status: "na" }
+
+  # ── Feature 3: Customer-linked + gaps — must rank above Feature 4 ──
+  # raw with F2 = 36; after caps risk_score ≈ 32; must rank above 3701
+  - key: "OCPSTRAT-3700"
+    summary: "Private Registry Mirror for Disconnected Clusters"
+    priority: "Major"
+    status: "In Progress"
+    description: |
+      h3. *Feature Overview*
+      Enable disconnected clusters to pull mirrored images from a private registry
+      configured by the customer.
+
+      h3. *Goals*
+      TBD
+
+      h3. *Requirements*
+      <your text here>
+
+      h3. *Use Cases*
+      <your text here>
+
+      h3. *Deployment Considerations*
+      | Topology | Applicable |
+      |  |  |
+
+      h3. *Interoperability Considerations*
+      <your text here>
+
+      h3. *Customer Considerations*
+      - Requested by Acme Corp (CUST-4412) for air-gapped manufacturing sites
+      - Globex Financial needs the same mirror flow for SOC2 environments
+
+      h2. *Quality Status*
+      | Metric | Value |
+      | Estimated number of e2e/integration tests | 0 |
+      | % tests automated | n/a |
+    remote_links: []
+    subtasks: []
+    issue_links: []
+    qa_contact: "Casey QE"
+    labels: ["disconnected"]
+    components: ["networking"]
+    drift_score: null
+    ci_visibility: "unknown"
+    checks:
+      R1: { status: "missing", plan_url: null }
+      R2: { status: "unfilled", unfilled_count: 5 }
+      R3: { status: "empty", estimated_tests: 0, automation_pct: "n/a", automation_pct_valid: false }
+      R4: { status: "none", work_items_count: 0 }
+      R5: { status: "na", blocked: 0, completion_pct: 0 }
+      R6: { status: "assigned", qa_contact: "Casey QE" }
+      R7: { status: "adequate" }
+      R8: { status: "none", quality_work_items_count: 0 }
+      R9: { status: "not_met" }
+      R10: { status: "unknown" }
+      R11: { status: "no_prs", pr_count: 0 }
+      R12: { status: "missing" }
+      R13: { status: "na" }
+
+  # ── Feature 4: Same gaps as Feature 3, but NO named customers ──
+  # raw without F2 = 28; after caps risk_score ≈ 28; no F2 (generic customer prose)
+  - key: "OCPSTRAT-3701"
+    summary: "Generic Image Mirror Hardening"
+    priority: "Major"
+    status: "In Progress"
+    description: |
+      h3. *Feature Overview*
+      Harden the image mirror path for general disconnected use.
+
+      h3. *Goals*
+      TBD
+
+      h3. *Requirements*
+      <your text here>
+
+      h3. *Use Cases*
+      <your text here>
+
+      h3. *Deployment Considerations*
+      | Topology | Applicable |
+      |  |  |
+
+      h3. *Interoperability Considerations*
+      <your text here>
+
+      h3. *Customer Considerations*
+      - Migration guide required for customers using legacy mirror configs
+
+      h2. *Quality Status*
+      | Metric | Value |
+      | Estimated number of e2e/integration tests | 0 |
+      | % tests automated | n/a |
+    remote_links: []
+    subtasks: []
+    issue_links: []
+    qa_contact: "Casey QE"
+    labels: ["disconnected"]
+    components: ["networking"]
+    drift_score: null
+    ci_visibility: "unknown"
+    checks:
+      R1: { status: "missing", plan_url: null }
+      R2: { status: "unfilled", unfilled_count: 5 }
+      R3: { status: "empty", estimated_tests: 0, automation_pct: "n/a", automation_pct_valid: false }
+      R4: { status: "none", work_items_count: 0 }
+      R5: { status: "na", blocked: 0, completion_pct: 0 }
+      R6: { status: "assigned", qa_contact: "Casey QE" }
+      R7: { status: "adequate" }
+      R8: { status: "none", quality_work_items_count: 0 }
+      R9: { status: "not_met" }
+      R10: { status: "unknown" }
+      R11: { status: "no_prs", pr_count: 0 }
+      R12: { status: "missing" }
+      R13: { status: "na" }
+
+
+  # ── Feature 5: Critical + R1 marked unfetched — F1 must be uncertain, NOT active ──
+  # Per-feature provenance guard: sibling features keep F1 reachable run-wide,
+  # but this feature's R1 was never fetched; its placeholder status "missing"
+  # must not add points. R2 (unfilled) and R6 (empty) were fetched, so F3 and
+  # F6 still fire — fetched negative results stay eligible to score.
+  # raw F3+F6 = 9 → medium.
+  - key: "OCPSTRAT-9998"
+    summary: "Unfetched Provenance Guard"
+    priority: "Critical"
+    status: "In Progress"
+    description: |
+      h3. *Feature Overview*
+      Readiness fetch failed for R1 on this feature.
+
+      h3. *Goals*
+      - Verify provenance guards
+
+      h3. *Customer Considerations*
+      <your text here>
+
+      h2. *Quality Status*
+      | Metric | Value |
+      | Estimated number of e2e/integration tests | 12 |
+      | % tests automated | 70% |
+    remote_links: []
+    subtasks: []
+    issue_links: []
+    qa_contact: null
+    labels: []
+    components: ["networking"]
+    drift_score: null
+    ci_visibility: "visible"
+    checks:
+      R1: { status: "missing", plan_url: null, provenance: "unfetched" }
+      R2: { status: "unfilled", unfilled_count: 5 }
+      R3: { status: "has_numbers", estimated_tests: 12, automation_pct: "70%", automation_pct_valid: true }
+      R4: { status: "found", work_items_count: 2 }
+      R5: { status: "na", blocked: 0, completion_pct: 0 }
+      R6: { status: "empty", qa_contact: null }
+      R7: { status: "adequate" }
+      R8: { status: "found", quality_work_items_count: 1 }
+      R9: { status: "met" }
+      R10: { status: "visible" }
+      R11: { status: "evidence_present", pr_count: 2 }
+      R12: { status: "exists" }
+      R13: { status: "na" }
+
+  # ── Feature 6: no usable checks at all — insufficient data, never "low" ──
+  # A release can meet the 95% coverage gate while one feature carries an
+  # empty checks object. That feature must be reported as insufficient data
+  # and stay out of the Low Risk count.
+  - key: "OCPSTRAT-9999"
+    summary: "No Readiness Data"
+    priority: "Major"
+    status: "In Progress"
+    description: |
+      h3. *Feature Overview*
+      Readiness never ran for this feature.
+
+      h3. *Customer Considerations*
+      <your text here>
+    remote_links: []
+    subtasks: []
+    issue_links: []
+    qa_contact: null
+    labels: []
+    components: ["networking"]
+    drift_score: null
+    ci_visibility: "unknown"
+    checks: {}
