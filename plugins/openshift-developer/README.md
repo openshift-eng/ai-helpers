@@ -64,6 +64,7 @@ Repeat steps 1-3 until the PR is approved and CI is green or non-actionable fail
 - **check-gates** — Fix and revalidate until tests, lint, builds, issue requirements, production readiness, and git cleanliness all pass.
 - **create-pr** — Push a completed feature branch and create a Jira-linked pull request.
 - **generate-test-plan** — Generate a comprehensive manual testing guide from a Jira issue, GitHub PR URLs, or both.
+- **test-plan-to-jira** — Compare a feature's test plan with its Jira work items and report which planned deliverables are tracked, partially tracked, or missing; drafts specific Stories for the gaps (each naming its artifact, target path, and observable done condition) and creates them only with `--create` after approval. Read-only by default.
 - **address-review-pr** — Fetch and address PR review comments: categorizes by priority, makes code changes, posts replies, and pushes. Does not handle CI failures.
 - **address-ci-failures** — Rebase when the PR needs it, then triage failing CI checks; fix only failures caused by the PR's changes, report infra/pre-existing/flake issues instead of out-of-scope fixes.
 - **has-review-work** — Read-only gate: `COMMENT_WORK` (unanswered authorized review comments) and `CI_WORK` (new non-optional CI failures, or a `needs-rebase` label) for follow-up agents.
