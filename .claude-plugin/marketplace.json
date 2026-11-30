@@ -616,6 +616,21 @@
         "pr-triage",
         "team-tools"
       ]
+    },
+    {
+      "name": "opnet-bug",
+      "source": "./plugins/opnet-bug",
+      "description": "Deep AI triage of untriaged OCPBUGS bugs for the OpenShift on-prem networking components",
+      "version": "0.0.1",
+      "category": "openshift",
+      "keywords": [
+        "openshift",
+        "networking",
+        "on-prem",
+        "bugs",
+        "triage",
+        "jira"
+      ]
     }
   ]
 }

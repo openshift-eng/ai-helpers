@@ -1,0 +1,52 @@
+{
+  "base_jql": "Project = OCPBUGS AND Assignee in (\"bnemec@redhat.com\", unassigned_jira) AND Status = NEW AND (labels is EMPTY OR labels != OPNETriaged) AND creator != 712020:ce324258-c2e2-4e15-a9a2-dad9817cfabd",
+  "done_label": "opnet-ai-triaged",
+  "issue_types": ["Bug", "Vulnerability"],
+  "comment_visibility": "public",
+  "visibility_group": "Red Hat Employee",
+  "visibility_group_id": "13bd0387-d75c-4c18-9d37-5439e8bf984c",
+  "components": [
+    {
+      "name": "Networking / kubernetes-nmstate",
+      "repos": ["openshift/kubernetes-nmstate"]
+    },
+    {
+      "name": "Networking / kubernetes-nmstate-operator",
+      "repos": ["openshift/kubernetes-nmstate"]
+    },
+    {
+      "name": "Networking / On-Prem DNS",
+      "repos": ["openshift/machine-config-operator", "openshift/baremetal-runtimecfg"]
+    },
+    {
+      "name": "Networking / On-Prem Host Networking",
+      "repos": ["openshift/machine-config-operator", "openshift/baremetal-runtimecfg"]
+    },
+    {
+      "name": "Networking / On-Prem Load Balancer",
+      "repos": ["openshift/machine-config-operator", "openshift/baremetal-runtimecfg", "openshift/kube-vip"]
+    },
+    {
+      "name": "Networking / runtime-cfg",
+      "repos": ["openshift/baremetal-runtimecfg"]
+    },
+    {
+      "name": "Machine Config Operator / platform-baremetal",
+      "repos": ["openshift/machine-config-operator"]
+    }
+  ],
+  "people": {
+    "cybertron": {
+      "jira_account_id": "70121:9cbdf71a-91af-456f-8d3f-b62edb599d0f"
+    },
+    "emy": {
+      "jira_account_id": "712020:ad875e87-a594-4568-a6bc-d5c9d90a92e8"
+    },
+    "mkowalski": {
+      "jira_account_id": "712020:d017012f-6157-4e2f-a239-f77175c609e5"
+    },
+    "rbbratta": {
+      "jira_account_id": "712020:d6de10d3-ab30-4723-bf3e-ed21b8bc4675"
+    }
+  }
+}

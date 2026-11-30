@@ -1,0 +1,8 @@
+{
+  "name": "opnet-bug",
+  "description": "Deep AI triage of untriaged OCPBUGS bugs for the OpenShift on-prem networking components",
+  "version": "0.0.1",
+  "author": {
+    "name": "github.com/openshift-eng"
+  }
+}
