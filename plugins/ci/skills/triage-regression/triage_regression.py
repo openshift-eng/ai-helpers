@@ -3,6 +3,7 @@ Create or update a Component Readiness triage record via the Sippy API.
 Links one or more regressions to a JIRA bug with a triage type and description.
 """
 
+import os
 import sys
 import json
 import urllib.request
@@ -26,17 +27,52 @@ def normalize_resolved(resolved: Optional[Dict[str, Any]]) -> Optional[Dict[str,
     return normalized
 
 
+EXCLUDE_COMPONENTS_ENV = "TRIAGE_EXCLUDE_COMPONENTS"
+
+
+def parse_excluded_components(*values: Optional[str]) -> List[str]:
+    """
+    Merge comma-separated component lists into one de-duplicated list.
+
+    Component names contain spaces and " / ", so the separator is a comma.
+    """
+    excluded = []
+    seen = set()
+    for value in values:
+        for name in (value or '').split(','):
+            name = name.strip()
+            if name and name.lower() not in seen:
+                seen.add(name.lower())
+                excluded.append(name)
+    return excluded
+
+
+def component_matches(component: str, requested: str) -> bool:
+    """
+    Same rule as list_regressions.py: case-insensitive, and a filter matches
+    the full component name or any " / "-separated segment of it.
+    """
+    component_lower = component.lower()
+    requested_lower = requested.lower()
+    if component_lower == requested_lower:
+        return True
+    return requested_lower in [segment.strip() for segment in component_lower.split('/')]
+
+
 class TriageManager:
     """Creates or updates triage records via the Sippy API."""
 
     BASE_URL = "https://sippy-auth.dptools.openshift.org/api/component_readiness/triages"
+
+    REGRESSION_URL = "https://sippy.dptools.openshift.org/api/component_readiness/regressions"
 
     VALID_TYPES = ("product", "test", "ci-infra", "product-infra")
 
     def __init__(self, regression_ids: List[int], token: str,
                  url: Optional[str] = None, triage_type: Optional[str] = None,
                  description: Optional[str] = None,
-                 triage_id: Optional[int] = None):
+                 triage_id: Optional[int] = None,
+                 excluded_components: Optional[List[str]] = None):
         """
         Initialize triage manager.
 
@@ -47,6 +83,8 @@ class TriageManager:
             triage_type: Triage type (required for create, optional for update - uses existing value)
             description: Optional description for the triage
             triage_id: Optional existing triage ID to update (omit to create new)
+            excluded_components: Component filters whose regressions must never be
+                added to a triage (opted out of triage by this caller)
         """
         self.regression_ids = regression_ids
         self.token = token
@@ -54,6 +92,8 @@ class TriageManager:
         self.triage_type = triage_type
         self.description = description
         self.triage_id = triage_id
+        self.excluded_components = excluded_components or []
+        self._added_ids = sorted(set(regression_ids))
         # These are populated from the existing triage during update()
         self._resolved = None
         self._resolution_reason = None
@@ -110,6 +150,45 @@ class TriageManager:
             print(f"Network error fetching triage {self.triage_id}: {e.reason}", file=sys.stderr)
             return None
 
+    def _fetch_regression_component(self, regression_id: int) -> Optional[str]:
+        """Return the component of a regression (public API), or None if it cannot be determined."""
+        req = urllib.request.Request(f"{self.REGRESSION_URL}/{regression_id}", method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                data = json.loads(response.read().decode('utf-8'))
+        except (urllib.error.URLError, ValueError) as e:
+            print(f"Failed to look up regression {regression_id}: {e}", file=sys.stderr)
+            return None
+        component = data.get('component') if isinstance(data, dict) else None
+        return component if isinstance(component, str) and component.strip() else None
+
+    def _excluded_error(self, added_ids: List[int], operation: str) -> Optional[Dict[str, Any]]:
+        """
+        Refuse the whole write if any regression being added belongs to an
+        excluded component, or if its component cannot be determined.
+        """
+        if not self.excluded_components:
+            return None
+
+        refused = []
+        for regression_id in added_ids:
+            component = self._fetch_regression_component(regression_id)
+            if component is None:
+                refused.append(f"{regression_id} (component unknown)")
+            elif any(component_matches(component, name) for name in self.excluded_components):
+                refused.append(f"{regression_id} ({component})")
+
+        if not refused:
+            return None
+        return {
+            'success': False,
+            'error': "Refusing to write: these regressions belong to components excluded from triage "
+                     f"({', '.join(self.excluded_components)}) or could not be checked: {', '.join(refused)}. "
+                     "Nothing was written. Drop them and retry with the remaining regression IDs.",
+            'operation': operation,
+            'regression_ids': self.regression_ids,
+        }
+
     def create(self) -> Dict[str, Any]:
         """
         Create a new triage record.
@@ -117,6 +196,10 @@ class TriageManager:
         Returns:
             dict: Response with success status and created triage or error
         """
+        refused = self._excluded_error(self._added_ids, "create")
+        if refused is not None:
+            return refused
+
         payload = self._build_payload()
         data = json.dumps(payload).encode('utf-8')
         req = urllib.request.Request(
@@ -178,6 +261,13 @@ class TriageManager:
             if reg_id is not None:
                 existing_ids.add(reg_id)
 
+        # Only the IDs this call adds are checked against the excluded
+        # components; regressions already on the triage are left alone.
+        self._added_ids = sorted(set(self.regression_ids) - existing_ids)
+        refused = self._excluded_error(self._added_ids, "update")
+        if refused is not None:
+            return refused
+
         merged_ids = existing_ids | set(self.regression_ids)
         self.regression_ids = sorted(merged_ids)
 
@@ -210,6 +300,7 @@ class TriageManager:
                     'success': True,
                     'operation': operation,
                     'regression_ids': self.regression_ids,
+                    'added_regression_ids': self._added_ids,
                     'triage': response_data,
                 }
 
@@ -285,6 +376,11 @@ def format_summary(results: Dict[str, Any]) -> str:
 
 def main():
     """Create or update a triage record from command line."""
+    if len(sys.argv) == 2 and sys.argv[1] == '--capabilities':
+        # Lets a caller confirm, without a token or a write, that this copy enforces exclusions.
+        print(json.dumps({"exclude_components": True}))
+        return 0
+
     if len(sys.argv) < 2:
         print("Usage: triage_regression.py <regression_ids> [options]", file=sys.stderr)
         print("", file=sys.stderr)
@@ -300,6 +396,9 @@ def main():
         print("  --triage-id <id>       Existing triage ID to update (omit to create new)", file=sys.stderr)
         print("  --description <text>   Description for the triage", file=sys.stderr)
         print("  --format json|summary  Output format (default: json)", file=sys.stderr)
+        print("  --exclude-components <list>  Comma-separated components whose regressions must not be", file=sys.stderr)
+        print(f"                         triaged; added to the {EXCLUDE_COMPONENTS_ENV} environment variable", file=sys.stderr)
+        print("  --capabilities         Print supported features as JSON and exit (no token needed)", file=sys.stderr)
         print("", file=sys.stderr)
         print("Examples:", file=sys.stderr)
         print("  # Create a new triage for one regression", file=sys.stderr)
@@ -329,6 +428,7 @@ def main():
     description = None
     triage_id = None
     output_format = 'json'
+    exclude_arg = None
 
     i = 2
     while i < len(sys.argv):
@@ -351,6 +451,9 @@ def main():
             i += 2
         elif arg == '--description' and i + 1 < len(sys.argv):
             description = sys.argv[i + 1]
+            i += 2
+        elif arg == '--exclude-components' and i + 1 < len(sys.argv):
+            exclude_arg = sys.argv[i + 1]
             i += 2
         elif arg == '--format' and i + 1 < len(sys.argv):
             output_format = sys.argv[i + 1]
@@ -380,7 +483,10 @@ def main():
 
     # Create or update
     try:
-        manager = TriageManager(regression_ids, token, url, triage_type, description, triage_id)
+        # The flag can only add to the environment's list, never narrow it.
+        excluded_components = parse_excluded_components(os.environ.get(EXCLUDE_COMPONENTS_ENV), exclude_arg)
+        manager = TriageManager(regression_ids, token, url, triage_type, description, triage_id,
+                                excluded_components)
 
         if triage_id is not None:
             results = manager.update()

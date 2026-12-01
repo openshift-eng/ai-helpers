@@ -316,6 +316,13 @@ python3 plugins/teams/skills/list-regressions/list_regressions.py \
   - Examples: `--components Monitoring etcd "kube-apiserver"`
   - Filtering is performed after fetching data from the API
 
+- `--exclude-components`: Exclude regressions of these components
+  - Values: Space-separated list of component names, matched like `--components` (case-insensitive, hierarchy-aware)
+  - Applied after every other filter; exclusion wins over `--components` and `--team`
+  - Summaries are computed from the retained regressions only
+  - Adds a top-level `excluded_components` object to the output: for each filter, the number of dropped regressions (`total`, `open`, `open_untriaged`). A filter with all-zero counts matched nothing in this view
+  - Example: `--exclude-components "Networking / ovn-kubernetes" Monitoring`
+
 - `--test-name`: Filter by exact test name
   - Value: Exact test name string (case-sensitive)
   - Returns only regressions for this specific test across all variants and components
