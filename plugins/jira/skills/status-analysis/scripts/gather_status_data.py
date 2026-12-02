@@ -106,7 +106,7 @@ JIRA_LIST_RESTART_ATTEMPTS = 3  # Whole-list restarts when offsets shift mid-fet
 
 # GitHub rate limiting
 GITHUB_MAX_CONCURRENT_REQUESTS = 5  # Reduced from 10
-GITHUB_GRAPHQL_BATCH_SIZE = 30  # Reduced from 50 to avoid timeouts
+GITHUB_GRAPHQL_BATCH_SIZE = 10  # 30-PR batches take ~10s and trip the 504 gateway timeout
 GITHUB_RETRY_ATTEMPTS = 3  # Number of retries for transient errors
 GITHUB_RETRY_DELAY_SECONDS = 5  # Delay between retries
 GITHUB_ACTIVITY_PAGE_SIZE = 30  # Commits/reviews per GraphQL connection page
@@ -1249,8 +1249,12 @@ class GitHubClient:
         session: aiohttp.ClientSession,
         pr_refs: List[PRRef],
         not_older_than: Optional[datetime] = None,
-    ) -> Dict[str, Dict[str, Any]]:
+    ) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
         """Fetch multiple PRs using GraphQL batching with retry logic.
+
+        Returns the PR data keyed by URL and the URLs of PRs whose batch
+        could not be fetched at all, so callers can mark the affected
+        issues incomplete instead of reporting them as complete.
 
         When `not_older_than` is given, page each PR's commits and
         reviews backwards until they cover the reporting window (see
@@ -1258,9 +1262,10 @@ class GitHubClient:
         """
         if not pr_refs:
             logger.debug("No PR refs to fetch")
-            return {}
+            return {}, []
 
         results = {}
+        missing_urls: List[str] = []
         total_batches = (len(pr_refs) + GITHUB_GRAPHQL_BATCH_SIZE - 1) // GITHUB_GRAPHQL_BATCH_SIZE
         logger.info(f"Fetching {len(pr_refs)} PRs in {total_batches} GraphQL batch(es)")
 
@@ -1288,6 +1293,7 @@ class GitHubClient:
                     f"  PR batch {batch_num}: no usable GraphQL response; "
                     f"skipping {len(batch)} PRs"
                 )
+                missing_urls.extend(ref.url for ref in batch)
                 continue
 
             if "errors" in data:
@@ -1321,8 +1327,15 @@ class GitHubClient:
                             session, ref, pr_data, not_older_than
                         )
 
-        logger.info(f"Fetched {len(results)} PRs total")
-        return results
+
+        if missing_urls:
+            logger.warning(
+                f"Fetched {len(results)} PRs total; "
+                f"{len(missing_urls)} could not be fetched"
+            )
+        else:
+            logger.info(f"Fetched {len(results)} PRs total")
+        return results, missing_urls
 
 
 # =============================================================================
@@ -1893,13 +1906,14 @@ class StatusDataGatherer:
                 self.config.date_range.start.day,
                 tzinfo=timezone.utc,
             )
-            pr_data_map = await self.github.get_prs_batch(
+            pr_data_map, missing_pr_urls = await self.github.get_prs_batch(
                 session,
                 list(pr_refs_map.values()),
                 not_older_than=window_start,
             )
         else:
             pr_data_map = {}
+            missing_pr_urls = []
             if not session:
                 logger.warning("  No aiohttp session - skipping GitHub PR fetch")
             elif not pr_refs_map:
@@ -1917,6 +1931,7 @@ class StatusDataGatherer:
             pr_refs_map,
             pr_data_map,
             last_status_updates,
+            missing_pr_urls=missing_pr_urls,
         )
 
         duration = (datetime.now() - start_time).total_seconds()
@@ -1935,10 +1950,12 @@ class StatusDataGatherer:
         pr_refs_map: Optional[Dict[Tuple[str, str, int], PRRef]] = None,
         pr_data_map: Optional[Dict[str, Dict]] = None,
         last_status_updates: Optional[Dict[str, Optional[str]]] = None,
+        missing_pr_urls: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Build manifest and per-issue files."""
         pr_refs_map = pr_refs_map or {}
         pr_data_map = pr_data_map or {}
+        missing_pr_urls = set(missing_pr_urls or [])
 
         output_dir = self.config.output_dir
         issues_dir = output_dir / "issues"
@@ -2035,6 +2052,16 @@ class StatusDataGatherer:
                         issue_prs.append(filtered_pr)
                         total_prs += 1
 
+            # A linked PR whose batch never returned (exhausted retries)
+            # is absent from pr_data_map entirely; record it so neither
+            # this issue nor its timeline passes as complete.
+            missing_for_issue = sorted(
+                ref.url
+                for ref in pr_refs_map.values()
+                if issue_key in ref.found_in_issues
+                and ref.url in missing_pr_urls
+            )
+
             events_in_window = self._build_events_in_range(
                 changelog_in_range, comments_in_range, issue_prs,
                 self.config.date_range
@@ -2042,15 +2069,22 @@ class StatusDataGatherer:
             # A PR whose older activity pages could not be collected makes
             # the issue's timeline potentially incomplete; say so rather
             # than presenting it as the full picture.
-            events_in_window_complete = all(
+            activity_complete = all(
                 all((pr.get("activity_complete") or {}).values())
                 for pr in issue_prs
             )
-            if not events_in_window_complete:
+            events_in_window_complete = activity_complete and not missing_for_issue
+            if not activity_complete:
                 logger.warning(
                     f"  {issue_key}: PR activity incomplete for one or "
                     f"more linked PRs; events_in_window may miss older "
                     f"in-window commits or reviews"
+                )
+            if missing_for_issue:
+                logger.warning(
+                    f"  {issue_key}: {len(missing_for_issue)} linked PR(s) "
+                    f"could not be fetched; their activity is missing from "
+                    f"events_in_window"
                 )
 
             # Build issue data
@@ -2073,6 +2107,7 @@ class StatusDataGatherer:
                 "changelog_in_range": changelog_in_range,
                 "comments_in_range": comments_in_range,
                 "prs": issue_prs,
+                "missing_prs": missing_for_issue,
                 "events_in_window": events_in_window,
                 "events_in_window_complete": events_in_window_complete,
             }
@@ -2090,6 +2125,7 @@ class StatusDataGatherer:
                 "status": fields.get("status", {}).get("name", "Unknown"),
                 "descendants_count": len(desc_keys),
                 "prs_count": len(issue_prs),
+                "missing_prs_count": len(missing_for_issue),
             })
             logger.debug(f"  {issue_key}: {len(desc_keys)} descendants, {len(issue_prs)} PRs, {len(changelog_in_range)} changelog entries, {len(comments_in_range)} comments")
 
@@ -2112,6 +2148,7 @@ class StatusDataGatherer:
                 "total_issues": len(root_issues),
                 "total_descendants": sum(len(v) for v in all_descendant_keys.values()),
                 "total_prs": total_prs,
+                "total_missing_prs": len(missing_pr_urls),
                 "jira_requests": self.jira.request_count,
                 "fetch_duration_seconds": round(duration, 2),
             },

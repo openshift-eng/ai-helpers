@@ -8,6 +8,7 @@ replaced by a fake that mirrors Jira's oldest-first, 100-per-page
 semantics).
 """
 
+import json
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
@@ -892,17 +893,46 @@ class PrBatchFailureTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exhausted_retries_skip_batch_without_crashing(self) -> None:
         client = self.make_client(None)
-        results = await client.get_prs_batch(
+        results, missing = await client.get_prs_batch(
             None, [g.PRRef.from_url("https://github.com/o/r/pull/1")]
         )
         self.assertEqual(results, {})
+        self.assertEqual(missing, ["https://github.com/o/r/pull/1"])
 
     async def test_non_dict_response_skip_batch_without_crashing(self) -> None:
         client = self.make_client([])
-        results = await client.get_prs_batch(
+        results, missing = await client.get_prs_batch(
             None, [g.PRRef.from_url("https://github.com/o/r/pull/1")]
         )
         self.assertEqual(results, {})
+        self.assertEqual(missing, ["https://github.com/o/r/pull/1"])
+
+
+class PrMissingReportingTests(unittest.TestCase):
+    """PRs whose batch failed must be recorded, not silently dropped."""
+
+    def test_missing_pr_marks_issue_incomplete(self) -> None:
+        gatherer = make_gatherer()
+        ref = g.PRRef.from_url("https://github.com/o/r/pull/1")
+        ref.found_in_issues.add("TEST-1")
+        root_issues = [{
+            "key": "TEST-1",
+            "fields": {"summary": "s", "status": {"name": "Open"}},
+        }]
+
+        manifest = gatherer._build_manifest(
+            root_issues, {}, {}, {}, datetime.now(),
+            {ref.identity: ref}, {}, {},
+            missing_pr_urls=[ref.url],
+        )
+
+        issue_data = json.loads(
+            (gatherer.config.output_dir / "issues" / "TEST-1.json").read_text()
+        )
+        self.assertEqual(issue_data["missing_prs"], [ref.url])
+        self.assertFalse(issue_data["events_in_window_complete"])
+        self.assertEqual(manifest["stats"]["total_missing_prs"], 1)
+        self.assertEqual(manifest["issues"][0]["missing_prs_count"], 1)
 
 
 class ChangelogRecoveryTests(unittest.IsolatedAsyncioTestCase):
