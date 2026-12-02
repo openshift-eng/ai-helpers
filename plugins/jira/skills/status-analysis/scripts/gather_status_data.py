@@ -102,12 +102,15 @@ JIRA_BATCH_SIZE = 40  # Max tickets per JQL query
 JIRA_CHANGELOG_DELAY_SECONDS = 0.5  # Extra delay for changelog API (more rate-limited)
 JIRA_PAGE_RETRY_ATTEMPTS = 3  # Attempts for a single paginated-list page
 JIRA_PAGE_RETRY_DELAY_SECONDS = 5  # Base delay between page retries (scaled by attempt)
+JIRA_LIST_RESTART_ATTEMPTS = 3  # Whole-list restarts when offsets shift mid-fetch
 
 # GitHub rate limiting
 GITHUB_MAX_CONCURRENT_REQUESTS = 5  # Reduced from 10
 GITHUB_GRAPHQL_BATCH_SIZE = 30  # Reduced from 50 to avoid timeouts
 GITHUB_RETRY_ATTEMPTS = 3  # Number of retries for transient errors
 GITHUB_RETRY_DELAY_SECONDS = 5  # Delay between retries
+GITHUB_ACTIVITY_PAGE_SIZE = 30  # Commits/reviews per GraphQL connection page
+GITHUB_ACTIVITY_MAX_PAGES = 10  # Extra pages fetched per connection (bounded)
 
 
 # =============================================================================
@@ -265,7 +268,40 @@ def _name_tokens(*values: Optional[str]) -> Set[str]:
     return tokens
 
 
-_BOT_TOKENS = {"bot", "robot", "automation", "jenkins"}
+# GitHub App accounts carry this explicit marker, e.g.
+# coderabbitai[bot] or 41898282+github-actions[bot]@users.noreply.github.com.
+_BOT_MARKER_RE = re.compile(r"\[bot\]", re.IGNORECASE)
+
+# Whole tokens that identify an automation *account* when they appear
+# in a login or email (openshift-merge-bot, jenkins-ci, bot@redhat.com).
+_BOT_IDENTITY_TOKENS = {"bot", "robot", "automation", "jenkins"}
+
+# Display names that are automation identities in their entirety. A
+# display name is a person's name, so a lone token must not classify it
+# as automated: "Alice Jenkins" is a human, "Jenkins CI" is not.
+_KNOWN_BOT_NAMES = {
+    "automation for jira",
+    "ci bot",
+    "dependabot",
+    "github",
+    "github actions",
+    "github-actions",
+    "jenkins",
+    "jenkins ci",
+    "jenkins-ci",
+    "jira automation",
+    "k8s-ci-robot",
+    "openshift ci robot",
+    "openshift merge robot",
+    "openshift-ci-robot",
+    "openshift-merge-bot",
+    "openshift-merge-robot",
+}
+
+
+def _normalized_name(value: Optional[str]) -> str:
+    """Normalize a display name for exact automation-identity matching."""
+    return " ".join((value or "").lower().split())
 
 
 def _is_github_bot(
@@ -275,21 +311,30 @@ def _is_github_bot(
 ) -> bool:
     """Heuristically detect GitHub bot identities.
 
-    Matches the `[bot]` suffix GitHub App bots carry (in login or
-    email), hyphenated bot logins (openshift-merge-bot), and
-    robot/automation/jenkins display names. Token-based so a human
-    login, name, or email merely containing 'bot' as a substring
-    (e.g. 'abotkin') is not flagged. Personal privacy addresses
-    (12345+alice@users.noreply.github.com) belong to human accounts
-    and are not bot markers either — only explicit bot tokens are.
+    A login or email is an account identifier, so an explicit `[bot]`
+    marker or a whole automation token (openshift-merge-bot,
+    jenkins-ci, bot@...) there is conclusive; a `[bot]` marker in a
+    display name is also explicit. Otherwise a display name is a
+    person's name, so it only matches known automation identities;
+    token-matching it would flag humans such as "Alice Jenkins".
+    Substring matches (e.g. 'abotkin') never count. Personal privacy
+    addresses (12345+alice@users.noreply.github.com) belong to human
+    accounts and are not bot markers either.
     """
-    return bool(_name_tokens(login, name, email) & _BOT_TOKENS)
+    if any(
+        value and _BOT_MARKER_RE.search(value)
+        for value in (login, name, email)
+    ):
+        return True
+    if _name_tokens(login, email) & _BOT_IDENTITY_TOKENS:
+        return True
+    return _normalized_name(name) in _KNOWN_BOT_NAMES
 
 
 # Jira-side automation identities: the product's own integrations
 # (GitHub, Jira Automation) and CI hooks in addition to the generic
 # bot markers.
-_JIRA_BOT_TOKENS = _BOT_TOKENS | {"jira", "github"}
+_JIRA_BOT_TOKENS = _BOT_IDENTITY_TOKENS | {"jira", "github"}
 
 
 def _is_jira_bot(
@@ -297,18 +342,36 @@ def _is_jira_bot(
 ) -> bool:
     """Heuristically detect automation-authored Jira comments.
 
-    Integration and CI identities carry a whole automation word (bot,
-    robot, automation, jenkins, jira, github) in their display name or
-    email. Token-based, so a human display name containing such a word
-    as a substring (e.g. 'Mary Abbott') is not flagged. GitHub
-    personal privacy addresses (alice@users.noreply.github.com) belong
-    to human accounts and are exempt from the 'github' token.
+    Like `_is_github_bot`, an email is an account identifier and may
+    carry an explicit `[bot]` marker or an automation token (bot,
+    robot, automation, jenkins, jira, github); a `[bot]` marker in the
+    display name is explicit too. Otherwise a display name must be a
+    known automation identity in full, so "Alice Jenkins" stays human.
+    GitHub personal privacy addresses (alice@users.noreply.github.com)
+    belong to human accounts and are exempt from the 'github' token.
     """
+    if any(
+        value and _BOT_MARKER_RE.search(value) for value in (name, email)
+    ):
+        return True
     if email and email.lower().endswith("@users.noreply.github.com"):
         # A personal GitHub privacy address: a human's account, not the
         # GitHub integration identity.
         email = None
-    return bool(_name_tokens(name, email) & _JIRA_BOT_TOKENS)
+    if _name_tokens(email) & _JIRA_BOT_TOKENS:
+        return True
+    return _normalized_name(name) in _KNOWN_BOT_NAMES
+
+
+class _ListChangedDuringPagination(RuntimeError):
+    """A paginated list shifted while it was being read.
+
+    Jira offsets are positional, so an insertion or deletion mid-walk
+    shifts every later offset. The accumulated pages are then a mixed
+    snapshot that can contain a deleted entry and omit a surviving one;
+    callers restart the whole walk from a fresh probe rather than
+    presenting that as complete.
+    """
 
 
 # =============================================================================
@@ -562,25 +625,49 @@ class JiraClient:
         Page fetches use the same bounded-retry, fail-loud policy as
         changelog pagination: a truncated comment list must never pass
         as complete.
+
+        Jira paginates by offset, so a comment added or deleted during
+        the pass shifts every later offset; continuing would include a
+        deleted comment and omit a surviving one. When a page reports a
+        different `total`, discard the pass and restart from offset
+        zero, bounded. A list that never stabilises raises instead of
+        returning a mixed snapshot.
         """
-        comments: List[Dict[str, Any]] = []
-        start_at = 0
-        while True:
-            page = await self._fetch_json_with_retry(
-                f"{self.base_url}/rest/api/3/issue/{issue_key}/comment"
-                f"?startAt={start_at}&maxResults=100",
-                f"Comments for {issue_key}",
-            )
-            values = page.get("comments") or []
-            comments.extend(values)
-            total = page.get("total")
-            if (
-                page.get("isLast")
-                or not values
-                or (total is not None and len(comments) >= total)
-            ):
-                return comments
-            start_at += len(values)
+        for attempt in range(1, JIRA_LIST_RESTART_ATTEMPTS + 1):
+            comments: List[Dict[str, Any]] = []
+            start_at = 0
+            expected_total: Optional[int] = None
+            while True:
+                page = await self._fetch_json_with_retry(
+                    f"{self.base_url}/rest/api/3/issue/{issue_key}/comment"
+                    f"?startAt={start_at}&maxResults=100",
+                    f"Comments for {issue_key}",
+                )
+                values = page.get("comments") or []
+                total = page.get("total")
+                if expected_total is None:
+                    expected_total = total
+                elif total is not None and total != expected_total:
+                    logger.warning(
+                        f"Comments for {issue_key} changed during "
+                        f"pagination (total {expected_total} -> {total}), "
+                        f"restarting from offset 0 "
+                        f"(attempt {attempt}/{JIRA_LIST_RESTART_ATTEMPTS})"
+                    )
+                    break
+                comments.extend(values)
+                if (
+                    page.get("isLast")
+                    or not values
+                    or (total is not None and len(comments) >= total)
+                ):
+                    return comments
+                start_at += len(values)
+        raise RuntimeError(
+            f"Comments for {issue_key} kept changing during pagination "
+            f"after {JIRA_LIST_RESTART_ATTEMPTS} attempts; an incomplete "
+            f"list would be reported as complete"
+        )
 
     async def get_issue_changelog(
         self,
@@ -597,13 +684,33 @@ class JiraClient:
         walks backward while pages may still overlap `not_older_than`
         (the boundary-crossing page is kept). Issues with a single page
         of history cost exactly one request.
+
+        If the changelog shifts during the walk (an entry is added or
+        removed, so a requested offset no longer holds what it did), the
+        walk is restarted from a fresh probe, bounded; a changelog that
+        never stabilises raises rather than passing a mixed snapshot as
+        complete.
         """
-        pages = await self._fetch_changelog_pages(
-            issue_key, max_results, not_older_than
+        for attempt in range(1, JIRA_LIST_RESTART_ATTEMPTS + 1):
+            try:
+                pages = await self._fetch_changelog_pages(
+                    issue_key, max_results, not_older_than
+                )
+            except _ListChangedDuringPagination as exc:
+                logger.warning(
+                    f"{exc}; restarting from a fresh probe "
+                    f"(attempt {attempt}/{JIRA_LIST_RESTART_ATTEMPTS})"
+                )
+                continue
+            # Pages arrive newest-first, each oldest-first internally;
+            # reverse the page order to yield a globally oldest-first
+            # changelog.
+            return [entry for page in reversed(pages) for entry in page]
+        raise RuntimeError(
+            f"Changelog for {issue_key} kept changing during pagination "
+            f"after {JIRA_LIST_RESTART_ATTEMPTS} attempts; an incomplete "
+            f"changelog would be reported as complete"
         )
-        # Pages arrive newest-first, each oldest-first internally; reverse
-        # the page order to yield a globally oldest-first changelog.
-        return [entry for page in reversed(pages) for entry in page]
 
     async def _iter_changelog_pages(
         self,
@@ -617,6 +724,11 @@ class JiraClient:
         internally, as returned by Jira. Backward pagination stops once a
         page starts before `not_older_than` (when given) — earlier pages
         cannot hold newer entries because Jira sorts oldest-first.
+
+        `_ListChangedDuringPagination` is raised when a response
+        contradicts the `total`/offsets the walk was built on; the
+        caller must not treat already-yielded pages as a complete
+        changelog.
         """
         # Extra delay for changelog API which is more rate-limited
         await asyncio.sleep(JIRA_CHANGELOG_DELAY_SECONDS)
@@ -650,21 +762,30 @@ class JiraClient:
                 f"{base_url}?maxResults={fetch_len}&startAt={fetch_start}",
                 f"Changelog for {issue_key}",
             )
-            # A valid page is never empty here: startAt < total always
-            # yields values. Empty means the changelog shrank since
-            # `total` was read, and everything that still exists has
-            # already been fetched.
             values = page.get("values") or []
+            restated_total = page.get("total")
+            # A request with startAt < total never yields an empty page
+            # unless the changelog shrank since `total` was read, which
+            # shifts every offset already fetched.
             if not values:
-                break
-            if expect_last and not page.get("isLast"):
-                # The changelog grew since `total` was read; re-jump to
-                # the new tail (`total` is restated in every response).
-                new_total = page.get("total") or total
-                if new_total > total:
-                    total = new_total
+                raise _ListChangedDuringPagination(
+                    f"changelog for {issue_key} returned no entries at "
+                    f"offset {fetch_start} (total is now {restated_total})"
+                )
+            if restated_total is not None and restated_total != total:
+                if expect_last and restated_total > total:
+                    # The changelog grew since `total` was read; re-jump
+                    # to the new tail (`total` is restated in every
+                    # response).
+                    total = restated_total
                     remaining_start = total
                     continue
+                # Entries were added or removed mid-walk; offsets that
+                # have already been yielded are no longer trustworthy.
+                raise _ListChangedDuringPagination(
+                    f"changelog for {issue_key} changed during "
+                    f"pagination (total {total} -> {restated_total})"
+                )
             expect_last = False
             yield values
             remaining_start = fetch_start
@@ -702,13 +823,30 @@ class JiraClient:
         page and walks backward, stopping at the first match. Pages are
         consumed as they arrive, so a match on a recent page does not pay
         for the rest of the history. Returns the entry's `created`
-        timestamp, or None if no entry matches.
+        timestamp, or None if no entry matches. A changelog that shifts
+        mid-walk is rescanned from the start, bounded.
         """
-        async for page in self._iter_changelog_pages(issue_key, max_results, None):
-            for entry in reversed(page):  # newest-first within the page
-                if any(item_match(item) for item in entry.get("items", [])):
-                    return entry.get("created")
-        return None
+        for attempt in range(1, JIRA_LIST_RESTART_ATTEMPTS + 1):
+            try:
+                async for page in self._iter_changelog_pages(
+                    issue_key, max_results, None
+                ):
+                    for entry in reversed(page):  # newest-first within the page
+                        if any(
+                            item_match(item)
+                            for item in entry.get("items", [])
+                        ):
+                            return entry.get("created")
+                return None
+            except _ListChangedDuringPagination as exc:
+                logger.warning(
+                    f"{exc}; rescanning "
+                    f"(attempt {attempt}/{JIRA_LIST_RESTART_ATTEMPTS})"
+                )
+        raise RuntimeError(
+            f"Changelog for {issue_key} kept changing during pagination "
+            f"after {JIRA_LIST_RESTART_ATTEMPTS} attempts"
+        )
 
     async def fetch_changelogs_batch(
         self,
@@ -839,7 +977,8 @@ class GitHubClient:
                         deletions
                         changedFiles
                         reviewDecision
-                        reviews(last: 30) {{
+                        reviews(last: {GITHUB_ACTIVITY_PAGE_SIZE}) {{
+                            pageInfo {{ hasPreviousPage startCursor }}
                             nodes {{
                                 author {{ login ... on User {{ name }} }}
                                 state
@@ -861,7 +1000,8 @@ class GitHubClient:
                                 }}
                             }}
                         }}
-                        commits(last: 30) {{
+                        commits(last: {GITHUB_ACTIVITY_PAGE_SIZE}) {{
+                            pageInfo {{ hasPreviousPage startCursor }}
                             nodes {{
                                 commit {{
                                     oid
@@ -884,10 +1024,238 @@ class GitHubClient:
 
         return "query { " + " ".join(query_parts) + " }"
 
+    async def _post_graphql(
+        self, session, query: str, context: str = "GraphQL request"
+    ) -> Optional[Dict[str, Any]]:
+        """POST one GraphQL query with the batch path's retry policy.
+
+        Transient errors (502/503/504, timeouts) are retried a bounded
+        number of times; permanent failures give up and return None so
+        callers can mark the affected data incomplete instead of
+        reporting it as complete.
+        """
+        for attempt in range(1, GITHUB_RETRY_ATTEMPTS + 1):
+            async with self.semaphore:
+                try:
+                    if HAS_AIOHTTP:
+                        async with session.post(
+                            self.GRAPHQL_URL,
+                            headers=self._get_headers(),
+                            json={"query": query},
+                            timeout=aiohttp.ClientTimeout(total=60),
+                        ) as resp:
+                            if resp.status in (502, 503, 504):
+                                error = f"GitHub API error {resp.status}"
+                            elif resp.status != 200:
+                                text = await resp.text()
+                                logger.error(
+                                    f"{context}: GitHub API error "
+                                    f"{resp.status}: {text[:500]}"
+                                )
+                                return None
+                            else:
+                                return await resp.json()
+                    else:
+                        response = requests.post(
+                            self.GRAPHQL_URL,
+                            headers=self._get_headers(),
+                            json={"query": query},
+                            timeout=60,
+                        )
+                        if response.status_code in (502, 503, 504):
+                            error = f"GitHub API error {response.status_code}"
+                        elif response.status_code != 200:
+                            logger.error(
+                                f"{context}: GitHub API error "
+                                f"{response.status_code}"
+                            )
+                            return None
+                        else:
+                            return response.json()
+                except asyncio.TimeoutError:
+                    error = "Request timeout"
+                except Exception as e:
+                    logger.error(f"{context}: {e}")
+                    return None
+            if attempt < GITHUB_RETRY_ATTEMPTS:
+                delay = GITHUB_RETRY_DELAY_SECONDS * attempt
+                logger.warning(
+                    f"{context}: {error}, retrying in {delay}s "
+                    f"(attempt {attempt}/{GITHUB_RETRY_ATTEMPTS})"
+                )
+                await asyncio.sleep(delay)
+            else:
+                logger.error(
+                    f"{context}: {error}, giving up after "
+                    f"{GITHUB_RETRY_ATTEMPTS} attempts"
+                )
+        return None
+
+    def _build_pr_activity_query(
+        self, ref: PRRef, connection: str, cursor: str
+    ) -> str:
+        """Build a query for one older page of a PR's activity.
+
+        The batch query asks for the newest page of `commits` and
+        `reviews`; this walks backwards with `before` when that page
+        does not reach the reporting window.
+        """
+        owner = self._escape_graphql_string(ref.owner)
+        repo = self._escape_graphql_string(ref.repo)
+        escaped_cursor = self._escape_graphql_string(cursor)
+        if connection == "commits":
+            selection = f"""
+                commits(last: {GITHUB_ACTIVITY_PAGE_SIZE}, before: "{escaped_cursor}") {{
+                    pageInfo {{ hasPreviousPage startCursor }}
+                    nodes {{
+                        commit {{
+                            oid
+                            messageHeadline
+                            committedDate
+                            author {{ email name }}
+                        }}
+                    }}
+                }}"""
+        else:
+            selection = f"""
+                reviews(last: {GITHUB_ACTIVITY_PAGE_SIZE}, before: "{escaped_cursor}") {{
+                    pageInfo {{ hasPreviousPage startCursor }}
+                    nodes {{
+                        author {{ login ... on User {{ name }} }}
+                        state
+                        body
+                        submittedAt
+                    }}
+                }}"""
+        return f"""query {{
+            repository(owner: "{owner}", name: "{repo}") {{
+                pullRequest(number: {ref.number}) {{
+                    {selection}
+                }}
+            }}
+        }}"""
+
+    def _oldest_activity_timestamp(
+        self, connection: str, nodes: List[Dict[str, Any]]
+    ) -> Optional[datetime]:
+        """Timestamp of the oldest commit/review in `nodes`.
+
+        Connections are ordered oldest-first internally (the batch
+        query takes the `last` page), so the minimum is the point from
+        which the next older page continues.
+        """
+        timestamps = []
+        for node in nodes:
+            if connection == "commits":
+                value = (node.get("commit") or {}).get("committedDate")
+            else:
+                value = node.get("submittedAt")
+            parsed = parse_iso_datetime(value)
+            if parsed is not None:
+                timestamps.append(parsed)
+        return min(timestamps) if timestamps else None
+
+    async def _extend_pr_activity(
+        self,
+        session,
+        ref: PRRef,
+        pr_data: Dict[str, Any],
+        not_older_than: datetime,
+    ) -> None:
+        """Page a PR's commits and reviews back to the window start.
+
+        The batch query carries the newest 30 records of each
+        connection; a long-running PR can have older in-window records
+        beyond that page, which the date filter cannot recover. Records
+        the walk could not collect (bound reached or a request failed)
+        are marked incomplete on the PR so the timeline is not reported
+        as complete.
+        """
+        complete: Dict[str, bool] = {}
+        for connection in ("commits", "reviews"):
+            complete[connection] = await self._extend_pr_connection(
+                session, ref, connection, pr_data, not_older_than
+            )
+        pr_data["activity_complete"] = complete
+
+    async def _extend_pr_connection(
+        self,
+        session,
+        ref: PRRef,
+        connection: str,
+        pr_data: Dict[str, Any],
+        not_older_than: datetime,
+    ) -> bool:
+        """Fetch older pages of one connection until it covers the window.
+
+        Returns True when the connection was walked past the window (or
+        exhausted) and False when the bounded walk stopped first.
+        """
+        conn = pr_data.get(connection) or {}
+        nodes = list(conn.get("nodes") or [])
+        page_info = conn.get("pageInfo") or {}
+        pages_fetched = 0
+        while page_info.get("hasPreviousPage"):
+            if pages_fetched >= GITHUB_ACTIVITY_MAX_PAGES:
+                logger.warning(
+                    f"{ref.url}: {connection} still had older pages after "
+                    f"{GITHUB_ACTIVITY_MAX_PAGES} extra page(s); "
+                    f"in-window activity may be missing"
+                )
+                return False
+            oldest = self._oldest_activity_timestamp(connection, nodes)
+            if oldest is not None and oldest < not_older_than:
+                break
+            cursor = page_info.get("startCursor")
+            if not cursor:
+                return False
+            response = await self._post_graphql(
+                session,
+                self._build_pr_activity_query(ref, connection, cursor),
+                context=f"{connection} for {ref.url}",
+            )
+            if response is None:
+                logger.warning(
+                    f"{ref.url}: failed to fetch older {connection}; "
+                    f"in-window activity may be missing"
+                )
+                return False
+            try:
+                next_conn = (
+                    response["data"]["repository"]["pullRequest"][connection]
+                )
+            except (KeyError, TypeError):
+                logger.warning(
+                    f"{ref.url}: unexpected GraphQL response for older "
+                    f"{connection}; in-window activity may be missing"
+                )
+                return False
+            older_nodes = next_conn.get("nodes") or []
+            if not older_nodes:
+                break
+            nodes = list(older_nodes) + nodes
+            page_info = next_conn.get("pageInfo") or {}
+            pages_fetched += 1
+        if conn:
+            conn["nodes"] = nodes
+            conn["pageInfo"] = page_info
+            pr_data[connection] = conn
+        else:
+            pr_data[connection] = {"nodes": nodes, "pageInfo": page_info}
+        return True
+
     async def get_prs_batch(
-        self, session: aiohttp.ClientSession, pr_refs: List[PRRef]
+        self,
+        session: aiohttp.ClientSession,
+        pr_refs: List[PRRef],
+        not_older_than: Optional[datetime] = None,
     ) -> Dict[str, Dict[str, Any]]:
-        """Fetch multiple PRs using GraphQL batching with retry logic."""
+        """Fetch multiple PRs using GraphQL batching with retry logic.
+
+        When `not_older_than` is given, page each PR's commits and
+        reviews backwards until they cover the reporting window (see
+        `_extend_pr_activity`).
+        """
         if not pr_refs:
             logger.debug("No PR refs to fetch")
             return {}
@@ -907,77 +1275,10 @@ class GitHubClient:
             query = self._build_pr_query(batch)
             logger.debug(f"  GraphQL query length: {len(query)} chars")
 
-            # Retry loop for transient errors
-            data = None
-            last_error = None
-            for attempt in range(1, GITHUB_RETRY_ATTEMPTS + 1):
-                async with self.semaphore:
-                    try:
-                        if HAS_AIOHTTP:
-                            async with session.post(
-                                self.GRAPHQL_URL,
-                                headers=self._get_headers(),
-                                json={"query": query},
-                                timeout=aiohttp.ClientTimeout(total=60),
-                            ) as resp:
-                                # Check for transient errors that should be retried
-                                if resp.status in (502, 503, 504):
-                                    last_error = f"GitHub API error {resp.status}"
-                                    if attempt < GITHUB_RETRY_ATTEMPTS:
-                                        delay = GITHUB_RETRY_DELAY_SECONDS * attempt
-                                        logger.warning(f"  {last_error}, retrying in {delay}s (attempt {attempt}/{GITHUB_RETRY_ATTEMPTS})")
-                                        await asyncio.sleep(delay)
-                                        continue
-                                    else:
-                                        logger.error(f"  {last_error}, giving up after {GITHUB_RETRY_ATTEMPTS} attempts")
-                                        break
-                                elif resp.status != 200:
-                                    text = await resp.text()
-                                    logger.error(f"GitHub API error {resp.status}: {text[:500]}")
-                                    break
-                                data = await resp.json()
-                        else:
-                            response = requests.post(
-                                self.GRAPHQL_URL,
-                                headers=self._get_headers(),
-                                json={"query": query},
-                                timeout=60,
-                            )
-                            if response.status_code in (502, 503, 504):
-                                last_error = f"GitHub API error {response.status_code}"
-                                if attempt < GITHUB_RETRY_ATTEMPTS:
-                                    delay = GITHUB_RETRY_DELAY_SECONDS * attempt
-                                    logger.warning(f"  {last_error}, retrying in {delay}s (attempt {attempt}/{GITHUB_RETRY_ATTEMPTS})")
-                                    await asyncio.sleep(delay)
-                                    continue
-                                else:
-                                    logger.error(f"  {last_error}, giving up after {GITHUB_RETRY_ATTEMPTS} attempts")
-                                    break
-                            elif response.status_code != 200:
-                                logger.error(f"GitHub API error {response.status_code}")
-                                break
-                            data = response.json()
-
-                        # Success - exit retry loop
-                        break
-
-                    except asyncio.TimeoutError:
-                        last_error = "Request timeout"
-                        if attempt < GITHUB_RETRY_ATTEMPTS:
-                            delay = GITHUB_RETRY_DELAY_SECONDS * attempt
-                            logger.warning(f"  {last_error}, retrying in {delay}s (attempt {attempt}/{GITHUB_RETRY_ATTEMPTS})")
-                            await asyncio.sleep(delay)
-                            continue
-                        else:
-                            logger.error(f"  {last_error}, giving up after {GITHUB_RETRY_ATTEMPTS} attempts")
-                            break
-                    except Exception as e:
-                        logger.error(f"Error fetching PR batch: {e}")
-                        break
-
-            # Process response if we got data
-            if data is None:
-                continue
+            # Retry logic lives in _post_graphql.
+            data = await self._post_graphql(
+                session, query, context=f"PR batch {batch_num}"
+            )
 
             if "errors" in data:
                 logger.warning(f"GraphQL errors: {data['errors'][:2]}")
@@ -1001,6 +1302,14 @@ class GitHubClient:
                     logger.debug(f"    PR #{ref.number}: repo not found or no access")
 
             logger.debug(f"  Batch {batch_num} completed: {batch_success}/{len(batch)} PRs fetched")
+
+            if not_older_than is not None:
+                for ref in batch:
+                    pr_data = results.get(ref.url)
+                    if pr_data:
+                        await self._extend_pr_activity(
+                            session, ref, pr_data, not_older_than
+                        )
 
         logger.info(f"Fetched {len(results)} PRs total")
         return results
@@ -1239,6 +1548,10 @@ class StatusDataGatherer:
             "reviews_in_range": reviews_in_range,
             "commits_in_range": commits_in_range,
             "review_comments_in_range": review_comments_in_range,
+            # Per-connection flag: False when older pages could not be
+            # walked back to the window start, so in-window activity may
+            # be missing from the events timeline.
+            "activity_complete": pr_data.get("activity_complete", {}),
             "activity_summary": {
                 "commits_in_range": len(commits_in_range),
                 "reviews_in_range": len(reviews_in_range),
@@ -1562,7 +1875,19 @@ class StatusDataGatherer:
         # Step 7: Fetch PR data from GitHub
         logger.info("Step 7/8: Fetching PR data from GitHub")
         if session and pr_refs_map:
-            pr_data_map = await self.github.get_prs_batch(session, list(pr_refs_map.values()))
+            # The window's membership is date-based in UTC, so page PR
+            # activity back to UTC midnight of the first day.
+            window_start = datetime(
+                self.config.date_range.start.year,
+                self.config.date_range.start.month,
+                self.config.date_range.start.day,
+                tzinfo=timezone.utc,
+            )
+            pr_data_map = await self.github.get_prs_batch(
+                session,
+                list(pr_refs_map.values()),
+                not_older_than=window_start,
+            )
         else:
             pr_data_map = {}
             if not session:
@@ -1704,6 +2029,19 @@ class StatusDataGatherer:
                 changelog_in_range, comments_in_range, issue_prs,
                 self.config.date_range
             )
+            # A PR whose older activity pages could not be collected makes
+            # the issue's timeline potentially incomplete; say so rather
+            # than presenting it as the full picture.
+            events_in_window_complete = all(
+                all((pr.get("activity_complete") or {}).values())
+                for pr in issue_prs
+            )
+            if not events_in_window_complete:
+                logger.warning(
+                    f"  {issue_key}: PR activity incomplete for one or "
+                    f"more linked PRs; events_in_window may miss older "
+                    f"in-window commits or reviews"
+                )
 
             # Build issue data
             assignee = fields.get("assignee") or {}
@@ -1726,6 +2064,7 @@ class StatusDataGatherer:
                 "comments_in_range": comments_in_range,
                 "prs": issue_prs,
                 "events_in_window": events_in_window,
+                "events_in_window_complete": events_in_window_complete,
             }
 
             # Write issue file

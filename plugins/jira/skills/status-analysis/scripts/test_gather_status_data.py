@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 import gather_status_data as g
@@ -106,6 +107,7 @@ class GithubBotDetectionTests(unittest.TestCase):
             with self.subTest(login=login):
                 self.assertTrue(g._is_github_bot(login=login))
         self.assertTrue(g._is_github_bot(name="OpenShift Merge Robot"))
+        self.assertTrue(g._is_github_bot(name="openshift-merge-robot"))
         # App bot emails carry the [bot] suffix as a token.
         self.assertTrue(
             g._is_github_bot(email="41898282+github-actions[bot]@users.noreply.github.com")
@@ -118,6 +120,10 @@ class GithubBotDetectionTests(unittest.TestCase):
             with self.subTest(login=login):
                 self.assertFalse(g._is_github_bot(login=login))
         self.assertFalse(g._is_github_bot(name="Alice Botti"))
+        # A display name is a person's name, not an identity: a lone
+        # automation word there (a surname like Jenkins) must not flag.
+        self.assertFalse(g._is_github_bot(name="Alice Jenkins"))
+        self.assertFalse(g._is_github_bot(name="Alice Jenkins", login="ajenkins"))
         self.assertFalse(g._is_github_bot(email="user@redhat.com"))
         self.assertFalse(g._is_github_bot())
         # Personal privacy addresses belong to human accounts.
@@ -143,6 +149,9 @@ class JiraBotDetectionTests(unittest.TestCase):
         # exempt from the 'github' token.
         self.assertFalse(g._is_jira_bot(name="Mary Abbott"))
         self.assertFalse(g._is_jira_bot(name="Mary Abbott", email="mabbott@redhat.com"))
+        # A lone automation word in a display name is a surname, not an
+        # identity; only known automation names match in full.
+        self.assertFalse(g._is_jira_bot(name="Alice Jenkins"))
         self.assertFalse(g._is_jira_bot(email="12345+alice@users.noreply.github.com"))
         self.assertFalse(g._is_jira_bot())
 
@@ -396,12 +405,27 @@ class FakeJiraComments:
     with total/isLast metadata.
     """
 
-    def __init__(self, comments: list):
+    def __init__(
+        self,
+        comments: list,
+        shrink_after_request: int = 0,
+        shrink_every_request: int = 0,
+    ):
         self.comments = list(comments)
+        # Remove this many oldest comments once, just before the second
+        # request, simulating a concurrent deletion that shifts offsets.
+        self.shrink_after_request = shrink_after_request
+        # Remove this many oldest comments before every request after
+        # the first, simulating a list that never stabilises.
+        self.shrink_every_request = shrink_every_request
         self.requests = 0
 
     async def __call__(self, url: str, **kwargs):
         self.requests += 1
+        if self.requests > 1 and self.shrink_every_request:
+            del self.comments[: self.shrink_every_request]
+        elif self.requests == 2 and self.shrink_after_request:
+            del self.comments[: self.shrink_after_request]
         query = parse_qs(urlparse(url).query)
         max_results = min(int(query["maxResults"][0]), 100)
         start = int(query.get("startAt", ["0"])[0])
@@ -424,11 +448,21 @@ class FakeJiraPages:
     the newest end).
     """
 
-    def __init__(self, entries: list, grow_after_first_request: int = 0):
+    def __init__(
+        self,
+        entries: list,
+        grow_after_first_request: int = 0,
+        shrink_after_request: int = 0,
+        shrink_each_request: int = 0,
+    ):
         self.entries = list(entries)
         self.grow_after_first_request = grow_after_first_request
+        self.shrink_after_request = shrink_after_request
+        self.shrink_each_request = shrink_each_request
         # startAt -> remaining number of requests to fail (None response)
         self.fail_offsets: dict = {}
+        # 1-based request number from which every request fails
+        self.fail_from_request: int | None = None
         self.requests = 0
 
     async def __call__(self, url: str, **kwargs):
@@ -436,9 +470,15 @@ class FakeJiraPages:
         if self.requests == 2 and self.grow_after_first_request:
             extra = synthetic_changelog(len(self.entries) + self.grow_after_first_request)
             self.entries.extend(extra[len(self.entries):])
+        if self.requests > 1 and self.shrink_each_request:
+            del self.entries[: self.shrink_each_request]
+        elif self.requests == 2 and self.shrink_after_request:
+            del self.entries[: self.shrink_after_request]
         query = parse_qs(urlparse(url).query)
         max_results = min(int(query["maxResults"][0]), 100)  # API clamps to 100
         start = int(query.get("startAt", ["0"])[0])
+        if self.fail_from_request is not None and self.requests >= self.fail_from_request:
+            return None
         if self.fail_offsets.get(start, 0) > 0:
             self.fail_offsets[start] -= 1
             return None
@@ -454,8 +494,17 @@ class FakeJiraPages:
 
 class ChangelogPaginationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        g.JIRA_CHANGELOG_DELAY_SECONDS = 0  # keep tests fast
-        g.JIRA_PAGE_RETRY_DELAY_SECONDS = 0
+        self._zero_delays(
+            "JIRA_CHANGELOG_DELAY_SECONDS", "JIRA_PAGE_RETRY_DELAY_SECONDS"
+        )
+
+    def _zero_delays(self, *names: str) -> None:
+        # Patch (rather than assign) so the module-level settings are
+        # restored after each test, independent of test ordering.
+        for name in names:
+            patcher = mock.patch.object(g, name, 0)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def make_client(self, entries, grow=0):
         client = g.JiraClient(
@@ -541,6 +590,36 @@ class ChangelogPaginationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await client.get_issue_changelog("KEY-1")
 
+    async def test_failure_after_tail_page_still_raises(self) -> None:
+        # The tail page is collected first, then every request for the
+        # remainder fails: the accumulated tail must not escape as a
+        # partial changelog.
+        entries = synthetic_changelog(167)
+        client, fake = self.make_client(entries)
+        fake.fail_from_request = 3  # probe + tail succeed, remainder fails
+        with self.assertRaises(RuntimeError):
+            await client.get_issue_changelog("KEY-1")
+
+    async def test_shifted_changelog_restarts_from_fresh_probe(self) -> None:
+        # Deleting entries shifts every offset. The empty tail page must
+        # trigger a fresh probe, not a silently truncated changelog.
+        entries = synthetic_changelog(167)
+        client, fake = self.make_client(entries)
+        fake.shrink_after_request = 100
+        result = await client.get_issue_changelog("KEY-1")
+        self.assertEqual(result, fake.entries)  # the current full list
+        self.assertEqual(len(result), 67)
+        self.assertEqual(fake.requests, 3)  # probe + empty tail + fresh probe
+
+    async def test_unstable_changelog_raises(self) -> None:
+        # A changelog that keeps shifting never yields a consistent
+        # snapshot: bounded restarts, then fail loud.
+        entries = synthetic_changelog(167)
+        client, fake = self.make_client(entries)
+        fake.shrink_each_request = 1
+        with self.assertRaises(RuntimeError):
+            await client.get_issue_changelog("KEY-1")
+
     async def test_find_last_change_matching_returns_newest(self) -> None:
         entries = [
             {"created": "2026-01-01T00:00:00Z",
@@ -580,7 +659,9 @@ class ChangelogPaginationTests(unittest.IsolatedAsyncioTestCase):
 
 class CommentPaginationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        g.JIRA_PAGE_RETRY_DELAY_SECONDS = 0
+        patcher = mock.patch.object(g, "JIRA_PAGE_RETRY_DELAY_SECONDS", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def make_client(self, comments):
         client = g.JiraClient("https://test.atlassian.net", "token", "user")
@@ -601,6 +682,27 @@ class CommentPaginationTests(unittest.IsolatedAsyncioTestCase):
         result = await client.get_issue_comments("KEY-1")
         self.assertEqual(result, comments)
         self.assertEqual(fake.requests, 1)
+
+    async def test_deleted_comment_restarts_the_pass(self) -> None:
+        # A comment deleted between pages shifts every later offset;
+        # the pass must restart rather than mix snapshots.
+        comments = [{"id": str(i)} for i in range(250)]
+        client, fake = self.make_client(comments)
+        fake.shrink_after_request = 1
+        result = await client.get_issue_comments("KEY-1")
+        self.assertEqual(result, fake.comments)
+        self.assertEqual(len(result), 249)
+        self.assertNotIn({"id": "0"}, result)
+        # 2 requests to detect the shift + 3 for the stable pass.
+        self.assertEqual(fake.requests, 5)
+
+    async def test_unstable_comment_list_raises(self) -> None:
+        comments = [{"id": str(i)} for i in range(250)]
+        client = g.JiraClient("https://test.atlassian.net", "token", "user")
+        fake = FakeJiraComments(comments, shrink_every_request=1)
+        client._fetch_json = fake
+        with self.assertRaises(RuntimeError):
+            await client.get_issue_comments("KEY-1")
 
 
 class ExpandTruncatedCommentsTests(unittest.IsolatedAsyncioTestCase):
@@ -635,6 +737,144 @@ class ExpandTruncatedCommentsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(complete["fields"]["comment"]["comments"], full)
         self.assertEqual(unreported["fields"]["comment"]["comments"], full[:5])
         self.assertEqual(fetched, ["KEY-1"])
+
+
+class PrActivityPaginationTests(unittest.IsolatedAsyncioTestCase):
+    """The batch query carries only the newest 30 commits/reviews; older
+    in-window records must be paged back or the PR marked incomplete."""
+
+    WINDOW_START = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def make_client(self, responses):
+        client = g.GitHubClient("token")
+        calls = []
+
+        async def fake_post(session, query, context=""):
+            calls.append(query)
+            return responses.pop(0)
+
+        client._post_graphql = fake_post
+        return client, calls
+
+    async def test_no_extra_requests_when_page_covers_window(self) -> None:
+        client, calls = self.make_client([])
+        pr_data = {
+            "commits": {
+                "nodes": [{"commit": {"committedDate": "2026-01-03T00:00:00Z"}}],
+                "pageInfo": {"hasPreviousPage": False, "startCursor": "c1"},
+            },
+            "reviews": {
+                "nodes": [{"submittedAt": "2026-01-02T00:00:00Z"}],
+                "pageInfo": {"hasPreviousPage": False, "startCursor": "r1"},
+            },
+        }
+        await client._extend_pr_activity(
+            None, g.PRRef.from_url("https://github.com/o/r/pull/1"),
+            pr_data, self.WINDOW_START,
+        )
+        self.assertEqual(calls, [])
+        self.assertEqual(pr_data["activity_complete"],
+                         {"commits": True, "reviews": True})
+
+    async def test_older_commits_are_prepended_until_window_covered(
+        self,
+    ) -> None:
+        client, calls = self.make_client([{
+            "data": {"repository": {"pullRequest": {"commits": {
+                "nodes": [
+                    {"commit": {"committedDate": "2025-12-30T00:00:00Z"}},
+                    {"commit": {"committedDate": "2026-01-02T00:00:00Z"}},
+                ],
+                "pageInfo": {"hasPreviousPage": True, "startCursor": "c2"},
+            }}}},
+        }])
+        pr_data = {"commits": {
+            "nodes": [{"commit": {"committedDate": "2026-01-03T00:00:00Z"}}],
+            "pageInfo": {"hasPreviousPage": True, "startCursor": "c1"},
+        }}
+        await client._extend_pr_activity(
+            None, g.PRRef.from_url("https://github.com/o/r/pull/1"),
+            pr_data, self.WINDOW_START,
+        )
+        dates = [n["commit"]["committedDate"]
+                 for n in pr_data["commits"]["nodes"]]
+        self.assertEqual(dates, [
+            "2025-12-30T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+        ])
+        self.assertTrue(pr_data["activity_complete"]["commits"])
+        self.assertIn('before: "c1"', calls[0])
+        # The oldest merged commit predates the window, so no further
+        # page is requested even though hasPreviousPage stayed true.
+        self.assertEqual(len(calls), 1)
+
+    async def test_older_reviews_are_paged_with_before_cursor(self) -> None:
+        client, calls = self.make_client([{
+            "data": {"repository": {"pullRequest": {"reviews": {
+                "nodes": [
+                    {"submittedAt": "2025-12-29T00:00:00Z"},
+                    {"submittedAt": "2026-01-02T00:00:00Z"},
+                ],
+                "pageInfo": {"hasPreviousPage": False, "startCursor": "r2"},
+            }}}},
+        }])
+        pr_data = {"reviews": {
+            "nodes": [{"submittedAt": "2026-01-03T00:00:00Z"}],
+            "pageInfo": {"hasPreviousPage": True, "startCursor": "r1"},
+        }}
+        await client._extend_pr_activity(
+            None, g.PRRef.from_url("https://github.com/o/r/pull/1"),
+            pr_data, self.WINDOW_START,
+        )
+        dates = [n["submittedAt"] for n in pr_data["reviews"]["nodes"]]
+        self.assertEqual(dates, [
+            "2025-12-29T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+        ])
+        self.assertIn('reviews(last: 30, before: "r1")', calls[0])
+        self.assertTrue(pr_data["activity_complete"]["reviews"])
+
+    def test_completeness_flags_are_carried_to_filtered_pr(self) -> None:
+        gatherer = make_gatherer()
+        flags = {"commits": False, "reviews": True}
+        filtered = gatherer._filter_pr_to_range(
+            {"activity_complete": flags}, gatherer.config.date_range
+        )
+        self.assertEqual(filtered["activity_complete"], flags)
+
+    async def test_page_failure_marks_connection_incomplete(self) -> None:
+        client, calls = self.make_client([None])
+        pr_data = {"commits": {
+            "nodes": [{"commit": {"committedDate": "2026-01-03T00:00:00Z"}}],
+            "pageInfo": {"hasPreviousPage": True, "startCursor": "c1"},
+        }}
+        await client._extend_pr_activity(
+            None, g.PRRef.from_url("https://github.com/o/r/pull/1"),
+            pr_data, self.WINDOW_START,
+        )
+        self.assertFalse(pr_data["activity_complete"]["commits"])
+        self.assertTrue(pr_data["activity_complete"]["reviews"])
+        self.assertEqual(len(pr_data["commits"]["nodes"]), 1)
+
+    async def test_bounded_walk_marks_connection_incomplete(self) -> None:
+        response = {"data": {"repository": {"pullRequest": {"commits": {
+            "nodes": [{"commit": {"committedDate": "2026-01-05T00:00:00Z"}}],
+            "pageInfo": {"hasPreviousPage": True, "startCursor": "c2"},
+        }}}}}
+        client, calls = self.make_client([response])
+        pr_data = {"commits": {
+            "nodes": [{"commit": {"committedDate": "2026-01-06T00:00:00Z"}}],
+            "pageInfo": {"hasPreviousPage": True, "startCursor": "c1"},
+        }}
+        with mock.patch.object(g, "GITHUB_ACTIVITY_MAX_PAGES", 1):
+            await client._extend_pr_activity(
+                None, g.PRRef.from_url("https://github.com/o/r/pull/1"),
+                pr_data, self.WINDOW_START,
+            )
+        self.assertFalse(pr_data["activity_complete"]["commits"])
+        self.assertEqual(len(calls), 1)
 
 
 class ChangelogRecoveryTests(unittest.IsolatedAsyncioTestCase):

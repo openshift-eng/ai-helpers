@@ -290,12 +290,14 @@ For each issue in `manifest.issues`, read its detailed data:
 | `events_in_window` | Chronologically sorted in-range events from all sources (Jira status transitions, Jira comments, and GitHub commits/reviews/merges), each carrying its own UTC ISO-8601 `occurred_at` (normalized to `Z` suffix); the authoritative record of when activity happened. Changelog churn that is not a status change (link/label/rank/assignee edits) does not produce events |
 | `events_in_window[].author` | Display name of the actor (falls back to email, login, or `Unknown`); `author_email` (Jira sources, commits) or `author_login` (GitHub sources) carries the source identity when available |
 | `events_in_window` bot filtering | Bot-authored reviews and commits are excluded (see `reviews_in_range[].is_bot` / `commits_in_range[].is_bot`); merges are kept even when a merge bot performed them, since the merge itself is the evidence |
+| `events_in_window_complete` | `false` when a linked PR's older commits or reviews could not be paged back to the window start, so `events_in_window` may omit older in-window GitHub activity; `true` otherwise |
 | `prs` | GitHub PRs linked to this issue |
 | `prs[].owner` / `prs[].repo` / `prs[].number` | PR identity as extracted from the Jira link (may differ in spelling from `prs[].url`) |
 | `prs[].state` | OPEN, CLOSED, MERGED |
 | `prs[].activity_summary` | Quick check for in-range activity |
-| `prs[].commits_in_range` | Commits within date range |
-| `prs[].reviews_in_range` | Reviews within date range |
+| `prs[].activity_complete` | Per-connection flags (`commits`, `reviews`); `false` means older pages could not be walked back to the window start, so in-window records may be missing |
+| `prs[].commits_in_range` | Commits within date range (paged back to cover the window) |
+| `prs[].reviews_in_range` | Reviews within date range (paged back to cover the window) |
 
 ### Mapping to IssueActivityData
 
