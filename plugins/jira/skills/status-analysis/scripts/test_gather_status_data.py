@@ -877,6 +877,34 @@ class PrActivityPaginationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
 
 
+class PrBatchFailureTests(unittest.IsolatedAsyncioTestCase):
+    """A batch whose retries are exhausted returns None from
+    _post_graphql; the affected PRs must be dropped, not crash."""
+
+    def make_client(self, response):
+        client = g.GitHubClient("token")
+
+        async def fake_post(session, query, context=""):
+            return response
+
+        client._post_graphql = fake_post
+        return client
+
+    async def test_exhausted_retries_skip_batch_without_crashing(self) -> None:
+        client = self.make_client(None)
+        results = await client.get_prs_batch(
+            None, [g.PRRef.from_url("https://github.com/o/r/pull/1")]
+        )
+        self.assertEqual(results, {})
+
+    async def test_non_dict_response_skip_batch_without_crashing(self) -> None:
+        client = self.make_client([])
+        results = await client.get_prs_batch(
+            None, [g.PRRef.from_url("https://github.com/o/r/pull/1")]
+        )
+        self.assertEqual(results, {})
+
+
 class ChangelogRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_dropped_issue_changelog_is_refetched(self) -> None:
         gatherer = make_gatherer()

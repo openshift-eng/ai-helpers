@@ -1280,6 +1280,16 @@ class GitHubClient:
                 session, query, context=f"PR batch {batch_num}"
             )
 
+            # _post_graphql returns None when it gives up (e.g. repeated
+            # 502s) so the affected PRs are reported as missing rather
+            # than crashing the whole run.
+            if not isinstance(data, dict):
+                logger.warning(
+                    f"  PR batch {batch_num}: no usable GraphQL response; "
+                    f"skipping {len(batch)} PRs"
+                )
+                continue
+
             if "errors" in data:
                 logger.warning(f"GraphQL errors: {data['errors'][:2]}")
 
