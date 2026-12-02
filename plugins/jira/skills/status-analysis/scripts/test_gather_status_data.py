@@ -9,6 +9,7 @@ semantics).
 """
 
 import json
+import os
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
@@ -45,6 +46,26 @@ def synthetic_changelog(count: int) -> list:
         }
         for i in range(count)
     ]
+
+
+class EnvOverrideTests(unittest.TestCase):
+    """GitHub tuning knobs can be overridden from the environment."""
+
+    def test_positive_int_override(self) -> None:
+        with mock.patch.dict(os.environ, {"HERALD_TEST_TUNING": "7"}):
+            self.assertEqual(g._env_positive_int("HERALD_TEST_TUNING", 3), 7)
+
+    def test_unset_uses_default(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(g._env_positive_int("HERALD_TEST_TUNING", 3), 3)
+
+    def test_invalid_or_non_positive_uses_default(self) -> None:
+        for raw in ("nope", "0", "-2", ""):
+            with mock.patch.dict(os.environ, {"HERALD_TEST_TUNING": raw}):
+                with mock.patch("sys.stderr"):
+                    self.assertEqual(
+                        g._env_positive_int("HERALD_TEST_TUNING", 3), 3
+                    )
 
 
 class ParseIsoDatetimeTests(unittest.TestCase):

@@ -11,6 +11,10 @@ Environment Variables:
     JIRA_API_TOKEN: Your Atlassian API token (required)
     JIRA_USERNAME: Your Atlassian account email (required)
     GITHUB_TOKEN: GitHub personal access token with repo scope (required)
+    GITHUB_GRAPHQL_BATCH_SIZE: PRs per GraphQL request (default: 10)
+    GITHUB_RETRY_ATTEMPTS: Attempts for transient GitHub errors (default: 3)
+    GITHUB_RETRY_DELAY_SECONDS: Base delay between retries (default: 5)
+    GITHUB_MAX_CONCURRENT_REQUESTS: Parallel GitHub requests (default: 5)
 
 Usage:
     python3 gather_status_data.py --project OCPSTRAT --component "Control Plane"
@@ -104,11 +108,35 @@ JIRA_PAGE_RETRY_ATTEMPTS = 3  # Attempts for a single paginated-list page
 JIRA_PAGE_RETRY_DELAY_SECONDS = 5  # Base delay between page retries (scaled by attempt)
 JIRA_LIST_RESTART_ATTEMPTS = 3  # Whole-list restarts when offsets shift mid-fetch
 
-# GitHub rate limiting
-GITHUB_MAX_CONCURRENT_REQUESTS = 5  # Reduced from 10
-GITHUB_GRAPHQL_BATCH_SIZE = 10  # 30-PR batches take ~10s and trip the 504 gateway timeout
-GITHUB_RETRY_ATTEMPTS = 3  # Number of retries for transient errors
-GITHUB_RETRY_DELAY_SECONDS = 5  # Delay between retries
+def _env_positive_int(name: str, default: int) -> int:
+    """Read a positive-integer tuning override from the environment.
+
+    Invalid or non-positive values fall back to the default with a
+    warning, so a bad override cannot silently disable retries or
+    concurrency.
+    """
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        print(
+            f"Warning: ignoring invalid {name}={raw!r}; using {default}",
+            file=sys.stderr,
+        )
+        return default
+    return value
+
+
+# GitHub rate limiting. Each knob can be overridden from the environment;
+# callers such as Herald use that to tune a gather without editing this file.
+GITHUB_MAX_CONCURRENT_REQUESTS = _env_positive_int("GITHUB_MAX_CONCURRENT_REQUESTS", 5)
+GITHUB_GRAPHQL_BATCH_SIZE = _env_positive_int("GITHUB_GRAPHQL_BATCH_SIZE", 10)
+GITHUB_RETRY_ATTEMPTS = _env_positive_int("GITHUB_RETRY_ATTEMPTS", 3)
+GITHUB_RETRY_DELAY_SECONDS = _env_positive_int("GITHUB_RETRY_DELAY_SECONDS", 5)
 GITHUB_ACTIVITY_PAGE_SIZE = 30  # Commits/reviews per GraphQL connection page
 GITHUB_ACTIVITY_MAX_PAGES = 10  # Extra pages fetched per connection (bounded)
 
