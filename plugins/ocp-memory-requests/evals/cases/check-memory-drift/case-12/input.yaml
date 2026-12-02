@@ -1,0 +1,13 @@
+# case-12: dry run
+command_args: --dry-run --min-runs 1
+devel_release: '5.1'
+manifests_present:
+- marketplace-operator
+preexisting_bugs:
+- deployment: marketplace-operator
+  namespace: openshift-marketplace
+  affected_version: '5.1'
+  status: In Progress
+  labels: [ocp-memory-requests]
+  memory_drift_key: 5.1/openshift-marketplace/marketplace-operator
+  recommended_mb: 5.0
