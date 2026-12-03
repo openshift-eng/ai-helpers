@@ -24,10 +24,11 @@ demo/jira-refine-reproducer-readiness/run-demo.sh
 ```
 
 This validates the Jira fixture and the expected readiness contract, then prints
-the pre-merge and post-merge examples. The examples are stored in:
+the pre-merge and post-merge examples for OCPBUGS-141928. The examples are
+stored in:
 
-- `pre-merge-output.json`
-- `post-merge-output.json`
+- `OCPBUGS-141928-before.txt`
+- `OCPBUGS-141928-after.txt`
 
 ## Run the full LLM evaluation
 
