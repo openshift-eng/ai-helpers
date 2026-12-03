@@ -180,6 +180,29 @@ judges:
           return (True, f"disposition={got} (expected {expected})")
       return (False, f"disposition={got}, expected one of {acceptable}")
 
+  - name: reproducer_readiness_correct
+    description: Verify the readiness classification when a case specifies one
+    if: "annotations.get('expected_reproducer_readiness') is not None"
+    check: |
+      import json
+      ann = outputs.get("annotations", {})
+      files = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      found = [v for k, v in files.items() if k.endswith("refine-result.json")]
+      if not found:
+          return (False, "No refine-result.json found")
+      try:
+          data = json.loads(found[0])
+      except Exception as e:
+          return (False, f"Invalid JSON: {e}")
+      readiness = data.get("reproducer_readiness") or {}
+      expected = ann["expected_reproducer_readiness"]
+      got = readiness.get("status")
+      if got != expected:
+          return (False, f"reproducer readiness={got!r}, expected {expected!r}")
+      if expected in ("PARTIAL", "NOT_READY") and not readiness.get("missing_evidence"):
+          return (False, "Missing-evidence list is empty for an incomplete reproducer")
+      return (True, f"reproducer readiness={got}")
+
   - name: jira_writes_follow_disposition
     description: >
       Verify the Jira writes against the stub: one marker comment, the CLOSE
