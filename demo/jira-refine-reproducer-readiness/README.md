@@ -61,4 +61,17 @@ The post-merge result preserves the existing Jira disposition while adding:
 - safe diagnostics
 - open questions for the reporter or engineer
 
+## Jira solve handoff
+
+The local `jira-solve` skill now supports an explicit read-only triage preflight:
+
+```text
+/openshift-developer:jira-solve OCPBUGS-141928 --triage --ci
+```
+
+The preflight runs `jira-refine --dry-run`. A `NEEDS_INFO`,
+`NEED_HUMAN_ANALYSIS`, or `CLOSE` result stops before implementation. Only a
+`SOLVE` result continues to the implementation chain, carrying the readiness
+evidence into the solve contract.
+
 Live Kind or HCP execution is a follow-up enhancement, not part of this demo.
