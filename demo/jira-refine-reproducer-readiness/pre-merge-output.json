@@ -1,0 +1,12 @@
+{
+  "disposition": "NEEDS_INFO",
+  "summary": "Insufficient evidence to validate reported pod connectivity failure",
+  "missing_information": [
+    "Exact reproduction steps",
+    "Cluster version and network configuration",
+    "Relevant pod and OVN logs"
+  ],
+  "next_steps": [
+    "Request complete reproduction steps from the reporter"
+  ]
+}
