@@ -15,6 +15,28 @@ OBSERVED ERROR
 --------------
 runtime/cgo: pthread_create failed: Operation not permitted
 
+ROOT CAUSE ANALYSIS
+-------------------
+Observed trigger:
+- The ovnkube-identity workload fails during startup after the node runtime
+  changes from runc to crun.
+
+Likely mechanism:
+- The identity binary uses pthread_create during startup.
+- Under crun, glibc may use clone3 for thread creation.
+- The default seccomp profile may deny that syscall and return EPERM.
+- The denied thread creation prevents the identity process from starting.
+
+Impact:
+- The ovnkube-identity pod cannot become ready.
+- Webhook and CSR-approver functionality may be unavailable.
+
+RCA confidence: MEDIUM
+
+This is an evidence-backed working hypothesis, not a confirmed root cause.
+Confirmation requires the complete startup logs, rendered seccomp profile,
+node runtime information, and pod events.
+
 REPRODUCER READINESS
 --------------------
 Status: PARTIAL
