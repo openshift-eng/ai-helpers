@@ -1,6 +1,6 @@
 ---
 name: jira-refine
-description: Refine an OpenShift Jira bug into an evidence-backed disposition — CLOSE, SOLVE, NEEDS_INFO, or NEED_HUMAN_ANALYSIS — with a ticket draft, implementation plan, and backport targets when justified. Use when a bug needs refinement or triage, individually or as the decision primitive of an automated workflow; not for implementation or a readiness-only check.
+description: Refine an OpenShift Jira bug into an evidence-backed disposition — CLOSE, SOLVE, NEEDS_INFO, or NEED_HUMAN_ANALYSIS — with reproducer readiness, a ticket draft, implementation plan, and backport targets when justified. Use when a bug needs refinement or triage, individually or as the decision primitive of an automated workflow; not for implementation.
 ---
 
 ## Name
@@ -196,6 +196,42 @@ Assess both yourself, citing evidence and uncertainty:
 Missing logs or reproduction remain gaps, and a green fixture test does not
 prove the original workflow is fixed.
 
+### Assess reproducer readiness
+
+Treat reproducer readiness as evidence that informs the disposition; it is not a
+new disposition and must not override the existing outcome rules. Use the Jira
+description, comments, linked changes, public CI artifacts, and inspected source
+to record only what is supported:
+
+- **READY** — the reported steps and the required environment details are
+  sufficiently complete to reproduce and verify the symptom.
+- **PARTIAL** — the scenario is understandable, but one or more reproduction-
+  critical prerequisites, observations, or artifacts are missing.
+- **NOT_READY** — the report does not contain enough information to construct a
+  meaningful reproducer.
+- **UNVERIFIABLE** — the needed Jira, repository, CI, customer-case, or live
+  environment evidence is unavailable to this run.
+
+For every bug, record the readiness state and confidence (`high`, `medium`, or
+`low`) together with:
+
+1. confirmed reproduction steps and the reported actual-versus-expected result;
+2. missing prerequisites such as versions, topology, configuration, scale,
+   timing, commands, logs, or artifacts;
+3. safe, read-only diagnostic commands only when their purpose and expected
+   observation are clear;
+4. the evidence source for each material conclusion and any open question.
+
+Do not invent a reproducer from a vague symptom. Missing information supports
+`NEEDS_INFO` only when a reporter or owner can provide a specific fact that would
+resolve the uncertainty. Use `NEED_HUMAN_ANALYSIS` when the problem is credible
+but validation requires architectural judgment, ownership, or an unavailable
+environment. A `SOLVE` requires enough evidence for a bounded implementation and
+validation plan; `CLOSE` still requires evidence for the existing close rules.
+Do not execute the suggested diagnostics or create a live cluster in this
+workflow unless a separately authorized environment capability explicitly
+allows it.
+
 ## Choose one disposition
 
 | Disposition | Evidence required | Action |
@@ -315,9 +351,9 @@ never overrides `CLOSE`, `NEEDS_INFO`, or `NEED_HUMAN_ANALYSIS`.
 
 ## Deliverable
 
-Keep the caller-facing summary short: disposition, confidence, one-paragraph
-rationale, next action, and execution status (`NO_ACTION` / `REPAIRED` /
-`BLOCKED` / verified writes). Expand only what the caller needs to route the
+Keep the caller-facing summary short: disposition, reproducer readiness and
+confidence, one-paragraph rationale, next action, and execution status
+(`NO_ACTION` / `REPAIRED` / `BLOCKED` / verified writes). Expand only what the caller needs to route the
 result (for `SOLVE`: repo/branch, the Target Version, the backport targets, and
 that the plan is in the description; for
 `CLOSE`/`NEEDS_INFO`/`NEED_HUMAN_ANALYSIS`: the reason or ask already in the
