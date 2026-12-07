@@ -96,7 +96,7 @@ def fmt_ts(dt):
 # Core extraction
 # ---------------------------------------------------------------------------
 
-def extract_disruptions(items, backend_filter=None):
+def extract_disruptions(items, backend_filter=None, *, exact=False):
     """Extract disruption Error/Warning events, optionally filtered by backend names."""
     results = []
     for item in items:
@@ -110,8 +110,10 @@ def extract_disruptions(items, backend_filter=None):
         if not backend:
             continue
 
-        if backend_filter and not backend_matches_filter(backend, backend_filter):
-            continue
+        if backend_filter:
+            selected = backend in backend_filter if exact else backend_matches_filter(backend, backend_filter)
+            if not selected:
+                continue
 
         disruption_path = keys.get("disruption", "")
         src_node, dst_node, dst_endpoint = parse_disruption_path(disruption_path)
@@ -1326,6 +1328,29 @@ def format_text(data):
 # Main
 # ---------------------------------------------------------------------------
 
+def analyze_timelines(items, backend_filter=None, window=60, *, exact=False):
+    """Return the run evidence shared by the CLI and the unattended workflow."""
+    disruptions = extract_disruptions(items, backend_filter, exact=exact)
+    network_liveness = extract_network_liveness(items)
+    concurrent = extract_concurrent_events(items, disruptions, window)
+    run_context = extract_run_context(items)
+    source_analysis = analyze_source_nodes(disruptions)
+    episode_data = analyze_episodes(disruptions)
+    rollouts = link_rollouts_to_episodes(extract_revision_rollouts(items), episode_data)
+    summary = generate_summary(disruptions, network_liveness, concurrent, source_analysis,
+                               episode_data, rollouts)
+    return {
+        "disruptions": disruptions,
+        "concurrent_events": concurrent,
+        "run_context": run_context,
+        "source_node_analysis": source_analysis,
+        "network_liveness": network_liveness,
+        "episodes": episode_data,
+        "revision_rollouts": rollouts,
+        "summary": summary,
+    }
+
+
 def main():
     """Parse the timeline files and print the disruption report as text or JSON."""
     parser = argparse.ArgumentParser(
@@ -1369,17 +1394,9 @@ def main():
     backend_filter = args.backends.split(",") if args.backends else None
 
     items = load_items(args.files)
-    disruptions = extract_disruptions(items, backend_filter)
-    network_liveness = extract_network_liveness(items)
-    concurrent = extract_concurrent_events(items, disruptions, args.window)
-    run_context = extract_run_context(items)
-    source_analysis = analyze_source_nodes(disruptions)
-    episode_data = analyze_episodes(disruptions)
-    rollouts = link_rollouts_to_episodes(extract_revision_rollouts(items), episode_data)
-    payloads = find_payloads(args.files, items, args.prowjob)
-    summary = generate_summary(disruptions, network_liveness, concurrent, source_analysis,
-                               episode_data, rollouts)
-    links = generate_links(args.job_name, args.build_id, args.target, args.files)
+    data = analyze_timelines(items, backend_filter, args.window)
+    data["payloads"] = find_payloads(args.files, items, args.prowjob)
+    data["links"] = generate_links(args.job_name, args.build_id, args.target, args.files)
 
     blast_radius = None
     if args.blast_radius and not backend_filter:
@@ -1387,21 +1404,8 @@ def main():
     elif args.blast_radius and backend_filter:
         all_disruptions = extract_disruptions(items, backend_filter=None)
         blast_radius = format_blast_radius(all_disruptions, backend_filter)
-
-    data = {
-        "disruptions": disruptions,
-        "concurrent_events": concurrent,
-        "run_context": run_context,
-        "source_node_analysis": source_analysis,
-        "network_liveness": network_liveness,
-        "episodes": episode_data,
-        "revision_rollouts": rollouts,
-        "payloads": payloads,
-        "summary": summary,
-        "links": links,
-    }
-    if blast_radius is not None:
-        data["blast_radius"] = blast_radius
+        if blast_radius is not None:
+            data["blast_radius"] = blast_radius
 
     if args.format == "json":
         json.dump(data, sys.stdout, indent=2)

@@ -132,7 +132,7 @@ def _pick_side(candidates, jobs, split, per_side):
     return sorted(chosen, key=_time)
 
 
-def build_around(runs, split, per_side=DEFAULT_PER_SIDE, window_days=DEFAULT_WINDOW_DAYS):
+def build_around(runs, split, per_side=DEFAULT_PER_SIDE, window_days=DEFAULT_WINDOW_DAYS, *, allow_partial=False):
     """Propose cohorts around `split` (a datetime). Returns the cohorts dict."""
     window = timedelta(days=window_days)
     in_window = [r for r in runs if split - window <= _time(r) <= split + window]
@@ -149,7 +149,7 @@ def build_around(runs, split, per_side=DEFAULT_PER_SIDE, window_days=DEFAULT_WIN
     usable = [r for r in usable if not r.get("liveness_unreliable")]
     before = [r for r in usable if _time(r) < split]
     after = [r for r in usable if _time(r) >= split]
-    if not before or not after:
+    if not allow_partial and (not before or not after):
         raise CohortError("no usable runs on the %s side within %d day(s) of %s; widen --window-days"
                           % ("before" if not before else "after", window_days, sippy.rfc3339(split)))
     jobs_before = {r["job"] for r in before}

@@ -393,7 +393,7 @@ def filter_disruption_data(disruption_data, selectors):
     return filtered
 
 
-def disruption_peak(disruption_entries, selectors):
+def disruption_peak(disruption_entries, selectors, *, exact=False):
     """Return (seconds, backend_name) for the highest exact selected match.
 
     seconds is None when there is no disruption data for the run on the
@@ -401,7 +401,7 @@ def disruption_peak(disruption_entries, selectors):
     job does not measure them, or the name is misspelled). A measured backend
     has a row even at 0s, so a missing one is unknown, not 0s.
     """
-    allowed = expand_backend_selectors(selectors)
+    allowed = set(selectors) if exact else expand_backend_selectors(selectors)
     if not disruption_entries:
         return None, None
     best_secs = None

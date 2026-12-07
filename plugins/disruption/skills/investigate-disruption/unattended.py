@@ -1,0 +1,630 @@
+#!/usr/bin/env python3
+"""Run W3 from a disruption scan episode with an unattended investigation budget."""
+
+import argparse
+import importlib
+import json
+import math
+import re
+import signal
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import quote
+
+import episode as handoff
+
+HERE = Path(__file__).resolve().parent
+for library in (HERE / "scripts", HERE.parent.parent / "scripts"):
+    if (library / "disruption_common").is_dir():
+        sys.path.insert(0, str(library))
+        break
+
+from disruption_common import gcs, known_issues, payloads, sippy, state  # noqa: E402
+from disruption_common.stats import percentile  # noqa: E402
+
+# Three investigations can spend at most 24 of the 25 disruption requests per
+# rolling hour. Retries and recursive splits use the same attempt allowance.
+MAX_DISRUPTION_ATTEMPTS = 8
+RATE_LIMIT_WAIT = 15
+SIDES = ("before", "after")
+MECHANISMS = {
+    "OVSVswitchdLog during disruption": "networking",
+    "kube-apiserver rollouts with disruption inside": "apiserver",
+    "openshift-apiserver rollouts with disruption inside": "apiserver",
+    "KubeletLog during disruption": "node",
+    "NodeMonitor during disruption": "node",
+    "PodLog during disruption": "workloads",
+    "etcd rollouts with disruption inside": "etcd",
+    "EtcdLog during disruption": "etcd",
+    "EtcdDiskCommitDuration during disruption": "etcd",
+    "EtcdDiskWalFsyncDuration during disruption": "etcd",
+}
+COMPONENT_IMAGES = {
+    "networking": ("ovn-kubernetes", "cluster-network-operator", "openvswitch", "network-tools"),
+    "apiserver": ("hyperkube", "kube-apiserver", "openshift-apiserver", "cluster-kube-apiserver-operator"),
+    "node": ("machine-config-operator", "hyperkube", "kubelet"),
+    "workloads": ("hyperkube", "kube-controller-manager", "kube-scheduler"),
+    "etcd": ("etcd", "cluster-etcd-operator"),
+}
+SAFE_JOB = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+BUILD_ID = re.compile(r"[0-9]+")
+ISSUE_KEY = re.compile(r"(?:TRT|OCPBUGS)-[1-9][0-9]*")
+
+
+def load_stages(skills_dir):
+    """Resolve the same stage modules used by the interactive skills."""
+    modules = {
+        "trend": ("disruption-trend", "disruption_series"),
+        "cohorts": ("disruption-find-runs", "cohorts"),
+        "download": ("disruption-analyze-run", "download_timelines"),
+        "parse": ("disruption-analyze-run", "parse_disruption"),
+        "compare": ("disruption-compare-cohorts", "compare_cohorts"),
+        "payload_prs": ("disruption-change-suspects", "payload_prs"),
+    }
+    stages = {}
+    for name, (skill, module) in modules.items():
+        directory = skills_dir / skill
+        if not (directory / (module + ".py")).is_file():
+            raise ValueError("missing %s in %s; provide the complete disruption skills directory" %
+                             (module + ".py", directory))
+        sys.path.insert(0, str(directory))
+        stages[name] = importlib.import_module(module)
+    return SimpleNamespace(**stages)
+
+
+class DeadlineReached(RuntimeError):
+    """The shared wall-clock deadline interrupted a stage."""
+
+
+class Budget:
+    """Bound work in the standalone main thread and count actual Sippy attempts."""
+
+    def __init__(self, seconds, max_runs):
+        if type(seconds) not in (float, int) or not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError("time_limit_seconds must be positive and finite")
+        if type(max_runs) is not int or max_runs <= 0:
+            raise ValueError("max_runs must be a positive integer")
+        self.deadline = time.monotonic() + seconds
+        self.max_runs = max_runs
+        self.attempts = 0
+        self.reasons = set()
+        self.retry_blocked = False
+        self.sippy_errors = set()
+
+    def remaining(self):
+        return max(0, self.deadline - time.monotonic())
+
+    @staticmethod
+    def expire(_signum=None, _frame=None):
+        raise DeadlineReached("wall-clock time limit reached")
+
+    def run(self, func, *args, **kwargs):
+        """Interrupt blocking reads and computation, including inside subprocess.run."""
+        remaining = self.remaining()
+        if not remaining:
+            self.expire()
+        if signal.getitimer(signal.ITIMER_REAL)[0]:
+            raise RuntimeError("unattended investigation requires exclusive use of the wall-clock timer")
+        handler = signal.signal(signal.SIGALRM, self.expire)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, remaining)
+            return func(*args, **kwargs)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, handler)
+
+    def disruption_batch(self, ids):
+        if self.retry_blocked:
+            raise sippy.SippyError("insufficient time for Sippy rate-limit backoff")
+        if self.attempts >= MAX_DISRUPTION_ATTEMPTS:
+            self.reasons.add("sippy_request_limit")
+            raise sippy.SippyError("unattended Sippy disruption request limit reached")
+        try:
+            return self.run(self._disruption_request, ids)
+        except DeadlineReached as error:
+            self.reasons.add("time_limit")
+            raise sippy.SippyError(str(error)) from error
+        except sippy.SippyError as error:
+            self.sippy_errors.add("HTTP %d" % error.status if error.status else "transport or response error")
+            raise
+
+    def _disruption_request(self, ids):
+        self.attempts += 1
+        return sippy._fetch_disruption_batch(ids, follow_redirects=False)
+
+    def retry_sleep(self, seconds):
+        if seconds >= self.remaining():
+            self.retry_blocked = True
+            self.reasons.add("time_limit")
+            self.expire()
+        self.run(time.sleep, seconds)
+
+
+def stage(budget, errors, name, action, *args, default=None, **kwargs):
+    """Record a missed stage without discarding earlier evidence."""
+    try:
+        return budget.run(action, *args, **kwargs)
+    except DeadlineReached as error:
+        budget.reasons.add("time_limit")
+        errors.append("%s: %s" % (name, error))
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as error:
+        errors.append("%s: %s" % (name, gcs.sanitize_process_output(str(error))))
+    return default
+
+
+def collect_runs(episode, variants, onset, budget, errors, now):
+    """Reserve runs for both sides and the onset itself, using one run ledger."""
+    start, end = onset
+    radius = timedelta(days=7)
+    ranges = ((start - radius, start), (start, end), (end, min(end + radius, now)))
+    # Unused capacity can flow to the next region. With two slots, keep the
+    # before and after observations; with one slot, prefer the after region.
+    seats = ((budget.max_runs + 1) // 3, budget.max_runs // 3)
+    rows = {}
+    free = 0
+    charged = 0
+    for index, (lower, upper) in enumerate(ranges):
+        if not budget.remaining():
+            budget.reasons.add("time_limit")
+            break
+        if upper <= lower:
+            continue
+        allowance = seats[index] + free if index < 2 else budget.max_runs - charged
+        if not allowance:
+            budget.reasons.add("run_limit")
+            continue
+        batch, truncated = stage(
+            budget, errors, "Sippy run census", sippy.fetch_runs_in_window,
+            episode["Release"], variants, lower - timedelta(microseconds=1),
+            max_runs=allowance, until=upper, default=([], False))
+        for row in batch:
+            pid, job = str(row.get("prow_id", "")), row.get("job")
+            if (len(rows) < budget.max_runs and BUILD_ID.fullmatch(pid) and
+                    isinstance(job, str) and SAFE_JOB.fullmatch(job) and
+                    lower <= sippy.parse_timestamp(row.get("timestamp")) < upper):
+                rows[pid] = row
+        free = allowance - len(batch)
+        charged += len(batch)
+        if truncated:
+            budget.reasons.add("run_limit")
+        if any(str(r.get("prow_id", "")) not in rows for r in batch):
+            errors.append("Sippy run census: skipped malformed or out-of-window run records")
+    return list(rows.values()), (ranges[0][0], max(end, ranges[-1][1]))
+
+
+def measure_runs(episode, rows, cache_dir, budget, errors, trend_module):
+    """Measure the exact backend and classify MasterNodesUpdated on its rows only."""
+    ids = [str(row["prow_id"]) for row in rows]
+    cache = str(cache_dir / "disruption.json") if cache_dir else None
+
+    def bounded_retry_sleep(seconds):
+        try:
+            budget.retry_sleep(seconds)
+        except DeadlineReached:
+            # Let the existing batch loop retain completed batches and count
+            # unattempted IDs as lost when it tries them at the deadline.
+            budget.reasons.add("time_limit")
+
+    lookup, failed = sippy.fetch_disruption_data_with_failures(
+        ids, cache_path=cache, max_wait=RATE_LIMIT_WAIT,
+        sleep=bounded_retry_sleep, fetch_batch=budget.disruption_batch,
+        on_rate_limit=lambda: budget.reasons.add("sippy_retry_wait_limit"))
+    if failed:
+        details = sorted(budget.sippy_errors | (budget.reasons - {"run_limit"}))
+        errors.append("Sippy disruption lookup failed for %d run(s)%s" % (
+            len(failed), " (%s)" % ", ".join(details) if details else ""))
+    backend = episode["BackendName"]
+    wanted = episode["MasterNodesUpdated"]
+    failed_ids = set(failed)
+    missing = 0
+    selected_rows = []
+    selected = {}
+    for row in rows:
+        pid = str(row["prow_id"])
+        entries = [e for e in lookup.get(pid, ()) if e.get("backend_name") == backend]
+        values = {e.get("master_nodes_updated") for e in entries}
+        if pid in failed_ids or wanted in values:
+            selected_rows.append(row)
+            selected[pid] = ([e for e in entries if e.get("master_nodes_updated") == wanted] +
+                             [e for e in lookup.get(pid, ()) if e.get("backend_name") != backend])
+        elif not values or values <= {None, ""}:
+            missing += 1
+    if missing:
+        errors.append("%d run(s) had no exact backend measurement or no MasterNodesUpdated value" % missing)
+    runs = trend_module.build_runs(selected_rows, selected, [backend], failed=failed, exact=True)
+    for run in runs:
+        run["url"] = "https://prow.ci.openshift.org/view/gs/%s/logs/%s/%s" % (
+            gcs.GCS_BUCKET, quote(run["job"], safe=""), quote(run["prow_id"], safe=""))
+    return runs, missing
+
+
+def select_cohorts(stages, trend, runs, onset):
+    """Use the strongest practical increase within the onset window."""
+    start, end = onset
+    transitions = [t for t in (trend or {}).get("transitions", ())
+                   if start <= sippy.parse_timestamp(t["at"]) < end]
+    try:
+        _, transition = stages.cohorts.pick_transition(transitions)
+    except stages.cohorts.CohortError:
+        transition = None
+    if transition:
+        split = sippy.parse_timestamp(transition["at"])
+        candidates = runs
+        before_end = after_start = split
+    else:
+        # Avoid treating runs inside an uncertain onset window as baseline.
+        split = start + (end - start) / 2
+        candidates = [r for r in runs if not start <= sippy.parse_timestamp(r["timestamp"]) < end]
+        before_end, after_start = start, end
+    radius_days = stages.cohorts.DEFAULT_WINDOW_DAYS
+    if not transition:
+        # Keep seven days on either side of the entire uncertain interval.
+        radius_days += (end - start).total_seconds() / (2 * 86400)
+    cohorts = stages.cohorts.build_around(candidates, split, window_days=radius_days, allow_partial=True)
+    radius = timedelta(days=radius_days)
+    windows = {"before": (split - radius, before_end), "after": (after_start, split + radius)}
+    return cohorts, transition, windows
+
+
+def analyze_run(stages, run, backend, runs_dir, errors):
+    """Collect then parse one Prow run with exactly the requested probe."""
+    bid = run["prow_id"]
+    runner = gcs.process_runner.set(gcs.run_in_process_group)
+    try:
+        artifacts = stages.download.process_run(run["job"], bid, str(runs_dir), gather=True)
+    finally:
+        gcs.process_runner.reset(runner)
+    for name in ("error", "gather_error", "payload_warning"):
+        if artifacts.get(name):
+            errors.append("run %s: %s" % (bid, artifacts[name]))
+    if not artifacts["timeline_files"]:
+        return None
+    items = stages.parse.load_items(artifacts["timeline_files"])
+    if not items:
+        errors.append("run %s: timeline has no events" % bid)
+        return None
+    evidence = stages.parse.analyze_timelines(items, [backend], window=0, exact=True)
+    evidence["payloads"] = {"initial": artifacts["initial_payload"], "target": artifacts["target_payload"]}
+    run["initial_payload"] = artifacts["initial_payload"]
+    run["target_payload"] = artifacts["target_payload"]
+    state.write_json_atomic(str(runs_dir / bid / "parsed.json"), evidence, indent=2)
+    if artifacts.get("error") or evidence["summary"]["network_liveness_status"] in ("degraded", "unreliable"):
+        errors.append("run %s: excluded from comparison due to incomplete artifacts or degraded liveness" % bid)
+        return None
+    if run["seconds"] > 0 and not evidence["disruptions"]:
+        errors.append("run %s: Sippy reported disruption but no matching intervals were downloaded" % bid)
+        return None
+    return evidence
+
+
+def analyze_cohorts(stages, cohorts, backend, runs_dir, budget, errors):
+    parsed = {side: {} for side in SIDES}
+    # Alternate sides so deadlines are less likely to leave only one side.
+    for index in range(max(len(cohorts[side]) for side in SIDES)):
+        for side in SIDES:
+            if index >= len(cohorts[side]):
+                continue
+            if not budget.remaining():
+                budget.reasons.add("time_limit")
+                return parsed
+            run = cohorts[side][index]
+            evidence = stage(budget, errors, "run " + run["prow_id"], analyze_run,
+                             stages, run, backend, runs_dir, errors)
+            if evidence is not None:
+                parsed[side][run["prow_id"]] = evidence
+    return parsed
+
+
+def component_for_signal(signal_name):
+    """Suggest a routing category from a mechanism, never from the platform or backend."""
+    return next((component for prefix, component in MECHANISMS.items()
+                 if signal_name == prefix or signal_name.startswith(prefix + " (")), None)
+
+
+def compare_evidence(stages, cohorts, parsed, rules):
+    jobs = {side: {r["job"] for r in cohorts[side] if r["prow_id"] in parsed[side]} for side in SIDES}
+    shared = jobs["before"] & jobs["after"]
+    matrix, _ = stages.compare.build_matrix(parsed)
+    # Require repeatability on the same job. Pooling unequal job mixes can
+    # otherwise turn a job-specific signal into a false before/after change.
+    mechanisms = []
+    for job in sorted(shared):
+        same_job = {side: {r["prow_id"]: parsed[side][r["prow_id"]] for r in cohorts[side]
+                           if r["job"] == job and r["prow_id"] in parsed[side]} for side in SIDES}
+        if min(map(len, same_job.values())) < 2:
+            continue
+        stats = {side: stages.trend.summarize([r["seconds"] for r in cohorts[side]
+                                              if r["prow_id"] in same_job[side]]) for side in SIDES}
+        keys = {rule["percentile"].lower() for rule in rules}
+        if not stages.trend.is_practical(stats["before"], stats["after"]) or not any(
+                stats["after"][key] > stats["before"][key] for key in keys):
+            continue
+        comparison, _ = stages.compare.build_matrix(same_job)
+        for row in comparison:
+            component = component_for_signal(row["signal"])
+            if component and row["suggested"] in ("new", "more in after") and row["after"]["runs"] >= 2:
+                mechanisms.append({"signal": row["signal"], "component": component,
+                                   "job": job, "before": row["before"], "after": row["after"]})
+    return matrix, mechanisms
+
+
+def find_suspects(stages, cohorts, parsed, mechanisms, arch, cache_dir, runs_dir, errors):
+    """Shortlist changes in components that match the measured mechanisms."""
+    if not mechanisms:
+        return []
+    images = {image for item in mechanisms for image in COMPONENT_IMAGES[item["component"]]}
+    jobs = {item["job"] for item in mechanisms}
+    aligned = {side: [r for r in cohorts[side] if r["job"] in jobs and r["prow_id"] in parsed[side]]
+               for side in SIDES}
+    releases = {side: [payloads.payload_tag(r["target_payload"]) for r in aligned[side]
+                       if r.get("target_payload")] for side in SIDES}
+    before = releases["before"][-1] if releases["before"] else None
+    after = releases["after"][0] if releases["after"] else None
+    suspects = []
+    if before and after and before != after:
+        try:
+            data, _ = stages.payload_prs.load_changelog(before, after, arch=arch, cache_dir=cache_dir)
+            for component in stages.payload_prs.components(data, images):
+                for pr in component["prs"]:
+                    url = handoff.https_link(pr["url"], "github.com")
+                    if url and not any(s["url"] == url for s in suspects):
+                        suspects.append(dict(component=component["component"], summary=pr["title"] or url, url=url))
+        except stages.payload_prs.ChangelogError as error:
+            errors.append("change suspects: %s" % error)
+    if suspects:
+        return suspects
+    comparable = {side: {r["prow_id"]: parsed[side][r["prow_id"]] for r in aligned[side]} for side in SIDES}
+    dirs = {bid: str(runs_dir / bid) for side in SIDES for bid in comparable[side]}
+    versions, notes = stages.compare.component_versions(comparable, dirs)
+    if versions is None:
+        raise ValueError(" ".join(notes))
+    for component in versions:
+        repo, label = component["repo"], component["label"]
+        if label == "changed" and images.intersection(component["tags"]):
+            suspects.append(dict(component=repo, summary="Component commit differs between the parsed cohorts",
+                                 url=None))
+    return suspects
+
+
+def jira_matches(request, mechanisms, adapter, errors):
+    """Use the caller's read-only Jira adapter, with evidence for every demonstrated match."""
+    process = gcs.run_in_process_group([str(adapter)], input=json.dumps(request), text=True, capture_output=True)
+    if process.returncode != 0:
+        raise ValueError("read-only Jira adapter exited %d" % process.returncode)
+    data = json.loads(process.stdout)
+    if not isinstance(data, dict) or type(data.get("complete")) is not bool:
+        raise ValueError("Jira adapter must return a boolean complete and a matches array")
+    matches = data.get("matches")
+    if not isinstance(matches, list):
+        raise ValueError("Jira adapter must return a matches array")
+    valid = {m["signal"] for m in mechanisms}
+    reasons = {
+        "credentials_unavailable": "Jira read credentials unavailable",
+        "service_unavailable": "Jira read service unavailable",
+    }
+    reason = data.get("reason")
+    if reason is not None:
+        if reason not in reasons or data["complete"]:
+            raise ValueError("invalid Jira coverage reason")
+        errors.append(reasons[reason])
+    status = "complete" if data["complete"] else "partial"
+    if reason is not None and not matches:
+        status = "unavailable"
+    result = {"status": status, "demonstrated": [], "related": []}
+    seen = set()
+    for item in matches:
+        if not isinstance(item, dict):
+            raise ValueError("Jira matches must be objects")
+        key = handoff.text(item.get("key"), "Jira key")
+        if not ISSUE_KEY.fullmatch(key) or key in seen:
+            raise ValueError("invalid or duplicate Jira key")
+        seen.add(key)
+        evidence = handoff.text(item.get("evidence"), "Jira evidence")
+        signal_name = item.get("signal")
+        classification = item.get("classification")
+        if classification not in ("demonstrated", "related"):
+            raise ValueError("Jira classification must be demonstrated or related")
+        demonstrated = classification == "demonstrated" and isinstance(signal_name, str) and signal_name in valid
+        kind = "demonstrated" if demonstrated else "related"
+        result[kind].append(dict(key=key, url="https://" + known_issues.CLOUD_ID + "/browse/" + key,
+                                 evidence=evidence, signal=signal_name if demonstrated else None,
+                                 accounts_for_change=demonstrated and item.get("accounts_for_change") is True))
+    return result
+
+
+def percentile_deltas(episode, cohorts):
+    before, after = ([run["seconds"] for run in cohorts[side]] for side in SIDES)
+    deltas = {key: round(percentile(after, int(key[1:])) - percentile(before, int(key[1:])), 1)
+              if before and after else None for key in handoff.PERCENTILES}
+    return {"scan": episode["matched_rules"], "cohorts_seconds": deltas}
+
+
+def verdict_for(episode, cohorts, transition, mechanisms, jira, budget, errors):
+    if any(issue["accounts_for_change"] for issue in jira["demonstrated"]):
+        return "explained", "A changed mechanism matches a tracked change that accounts for the increase."
+    if mechanisms:
+        return "partially explained", ("The compared runs show a changed mechanism during the disruption. "
+                                       "The triggering change is unconfirmed.")
+    before, after = (cohorts["population"][side] for side in SIDES)
+    shared = {run["job"] for run in cohorts["before"]} & {run["job"] for run in cohorts["after"]}
+    healthy = not errors and not budget.reasons and shared and min(before["n"], after["n"]) >= 5
+    if (episode.get("within_historical_range") is True and episode["JobRuns"] >= 20
+            and episode["Relevance"] >= 2 and healthy and not transition
+            and all(after[p] <= before[p] for p in ("p50", "p95"))
+            and all(delta <= 0 for delta in percentile_deltas(episode, cohorts)["cohorts_seconds"].values())):
+        return "within historical range", ("The scan confirms the 90-day historical range, and the sampled "
+                                           "runs show no percentile increase around the onset window.")
+    return "unresolved", "The collected evidence does not establish what caused the reported increase."
+
+
+def investigate(episode, onset, variants, stages, output, cache_dir, budget, jira_adapter=None):
+    """Run W3 and retain the evidence and verdict reached before either ceiling."""
+    errors = []
+    now = datetime.now(timezone.utc)
+    rows, census = collect_runs(episode, variants, onset, budget, errors, now)
+    runs, missing = measure_runs(episode, rows, cache_dir, budget, errors, stages.trend)
+    trend_series = {"release": episode["Release"]}
+    trend = stage(budget, errors, "trend", stages.trend.analyze, trend_series, runs, *census,
+                  stages.trend.choose_bucket((census[1] - census[0]).days), "run_limit" in budget.reasons)
+    selection = stage(budget, errors, "cohort selection", select_cohorts, stages, trend, runs, onset)
+    cohorts, transition, windows = selection or select_cohorts(stages, None, [], onset)
+    for side in SIDES:
+        if not cohorts[side]:
+            errors.append("No usable runs for the %s cohort" % side)
+    parsed = analyze_cohorts(stages, cohorts, episode["BackendName"], output / "runs", budget, errors)
+    matrix, mechanisms = stage(budget, errors, "cohort comparison", compare_evidence,
+                               stages, cohorts, parsed, episode["matched_rules"], default=([], []))
+    suspects = stage(budget, errors, "change suspects", find_suspects, stages, cohorts, parsed,
+                     mechanisms, episode["Architecture"], cache_dir, output / "runs", errors, default=[])
+    request = known_issues.build_queries(
+        [episode["BackendName"]], keywords=sorted({m["signal"].split(" (", 1)[0] for m in mechanisms}),
+        signals=sorted({key for key, component in (("ovs", "networking"), ("etcd", "etcd"))
+                        if any(m["component"] == component for m in mechanisms)}))
+    request["mechanisms"] = mechanisms
+    request["suspects"] = suspects
+    request["episode"] = episode
+    request["cohorts"] = {side: cohorts[side] for side in SIDES}
+    state.write_json_atomic(str(output / "jira-queries.json"), request, indent=2)
+    jira = {"status": "unavailable", "demonstrated": [], "related": []}
+    if jira_adapter:
+        jira = stage(budget, errors, "Jira read", jira_matches, request, mechanisms, jira_adapter, errors,
+                     default=jira)
+    if not budget.remaining():
+        budget.reasons.add("time_limit")
+
+    verdict, summary = verdict_for(episode, cohorts, transition, mechanisms, jira, budget, errors)
+    if budget.reasons:
+        summary += " The investigation reached a budget limit."
+    components = {m["component"] for m in mechanisms}
+    for side in SIDES:
+        for run in cohorts[side]:
+            run["analyzed"] = run["prow_id"] in parsed[side]
+    result = {
+        "schema_version": 1,
+        "summary": summary,
+        "verdict": verdict,
+        "budget_exhausted": bool(budget.reasons),
+        "budget": {"max_runs": budget.max_runs, "sippy_disruption_attempts": budget.attempts,
+                   "exhausted": sorted(budget.reasons)},
+        "episode": episode,
+        "percentile_deltas": percentile_deltas(episode, cohorts),
+        "windows": {name: {"start": sippy.rfc3339(bounds[0]), "end": sippy.rfc3339(bounds[1])}
+                    for name, bounds in dict(windows, onset=onset, census=census).items()},
+        "transition": transition["at"] if transition else None,
+        "sample_counts": {"scan": episode["JobRuns"], "scanned": len(rows),
+                          "missing_measurement_or_variant": missing,
+                          "fetch_failed": sum(run["fetch_failed"] for run in runs),
+                          "unreliable": sum(run["liveness_unreliable"] for run in runs),
+                          **{side: {"available": cohorts["population"][side]["n"],
+                                    "selected": len(cohorts[side]), "analyzed": len(parsed[side])}
+                             for side in SIDES}},
+        "cohorts": {side: cohorts[side] for side in SIDES},
+        "representative_prow_links": {side: [r["url"] for r in cohorts[side] if r["analyzed"]] for side in SIDES},
+        "suspects": suspects,
+        "known_issues": jira,
+        "grafana_link": handoff.grafana_link(episode, onset),
+        "suggested_component": next(iter(components)) if len(components) == 1 else None,
+        "mechanisms": mechanisms,
+        "errors": errors,
+    }
+    if len(jira["demonstrated"]) == 1:
+        result["jira_link"] = jira["demonstrated"][0]["url"]
+    notes = (trend or {}).get("caveats", []) + cohorts["notes"]
+    state.write_json_atomic(str(output / "investigation.json"),
+                            {"episode": episode, "variants": variants, "trend": trend, "runs": runs,
+                             "cohorts": cohorts, "comparison": matrix, "notes": notes}, indent=2)
+    return result, notes
+
+
+def markdown_text(value):
+    """Escape text supplied by the scan, artifacts, or Jira."""
+    return re.sub(r'([\\`*_{}\[\]()#+.!|<>])', r'\\\1', " ".join(str(value).split()))
+
+
+def report(result, notes):
+    episode = result["episode"]
+    line = markdown_text
+    out = ["# Disruption regression — %s (%s)" % (line(episode["BackendName"]), line(episode["Release"])),
+           "", "**Verdict** %s" % result["verdict"], "", result["summary"], "",
+           "[Scoped Grafana dashboard](<%s>)" % result["grafana_link"], "",
+           "## Observation windows", ""]
+    out += ["- %s — %s to %s" % (key, window["start"], window["end"])
+            for key, window in result["windows"].items()]
+    out += ["", "## Percentile deltas", ""]
+    for entry in result["percentile_deltas"]["scan"]:
+        percentile = entry["percentile"]
+        sampled = result["percentile_deltas"]["cohorts_seconds"][percentile]
+        out.append("- %s · %s · %s days — scan %gs, cohorts %s" %
+                   (percentile, entry["baseline"], entry["lookback"], entry["delta_seconds"],
+                    ("%gs" % sampled) if sampled is not None else "unavailable"))
+    out += ["", "## Cohorts", "",
+            "Scanned %d job runs. The scan reported %d samples." %
+            (result["sample_counts"]["scanned"], result["sample_counts"]["scan"]), ""]
+    for side in SIDES:
+        counts = result["sample_counts"][side]
+        out += ["### %s" % side.capitalize(), "",
+                "%d analyzed / %d selected / %d eligible" %
+                (counts["analyzed"], counts["selected"], counts["available"]), ""]
+        out += ["- [%s](<%s>) — %gs%s" % (r["prow_id"], r["url"], r["seconds"],
+                                         "" if r["analyzed"] else " (timeline analysis unavailable)")
+                for r in result["cohorts"][side]]
+        out.append("")
+    out += ["## Mechanisms and change suspects", ""]
+    out += ["- %s in %s (%d/%d after, %d/%d before)" %
+            (line(m["signal"]), line(m["job"]), m["after"]["runs"], m["after"]["of"],
+             m["before"]["runs"], m["before"]["of"]) for m in result["mechanisms"]]
+    if not result["mechanisms"]:
+        out.append("No changed mechanism was demonstrated in the available cohorts.")
+    out += ["- %s %s" % (line(s["summary"]), "(<%s>)" % s["url"] if s["url"] else "")
+            for s in result["suspects"]]
+    if result["suggested_component"]:
+        out += ["", "Suggested component for triage — %s (ownership unverified)." % result["suggested_component"]]
+    out += ["", "## Known issues", "", "Jira search status — %s." % result["known_issues"]["status"]]
+    for kind in ("demonstrated", "related"):
+        out += ["- [%s](<%s>) · %s — %s" % (i["key"], i["url"], kind, line(i["evidence"]))
+                for i in result["known_issues"][kind]]
+    out += ["", "## Limits", ""]
+    out += ["- Budget limit — %s" % line(reason) for reason in result["budget"]["exhausted"]]
+    out += ["- " + line(note) for note in notes + result["errors"]]
+    return "\n".join(out).rstrip() + "\n"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--episode", required=True, type=Path, help="Normalized V5 handoff JSON")
+    parser.add_argument("--output-dir", required=True, type=Path, help="Directory for this investigation")
+    parser.add_argument("--time-limit-seconds", required=True, type=float)
+    parser.add_argument("--max-runs", required=True, type=int, help="Maximum distinct Prow runs across all stages")
+    parser.add_argument("--cache-dir", type=Path, default=Path(".work/disruption-analysis/cache"))
+    parser.add_argument("--skills-dir", type=Path, default=HERE.parent, help="Root of the installed disruption skills")
+    parser.add_argument("--jira-adapter", type=Path, help="Optional executable providing read-only Jira search")
+    args = parser.parse_args(argv)
+    try:
+        with args.episode.open() as src:
+            episode, onset, variants = handoff.load_episode(json.load(src))
+        stages = load_stages(args.skills_dir)
+        budget = Budget(args.time_limit_seconds, args.max_runs)
+        output = args.output_dir.resolve()
+        adapter = args.jira_adapter.resolve() if args.jira_adapter else None
+        if any((output / name).exists() for name in ("result.json", "report.md", "investigation.json",
+                                                     "jira-queries.json")):
+            raise ValueError("output directory already contains an investigation; choose a new directory")
+    except (OSError, ValueError, OverflowError) as error:
+        parser.error(str(error))
+    try:
+        (output / "runs").mkdir(parents=True)
+        result, notes = investigate(episode, onset, variants, stages, output, args.cache_dir, budget, adapter)
+        (output / "report.md").write_text(report(result, notes), encoding="utf-8")
+        state.write_json_atomic(str(output / "result.json"), result, indent=2)
+    except OSError as error:
+        print("Cannot write investigation output: %s" % error, file=sys.stderr)
+        return 1
+    print(output / "result.json")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

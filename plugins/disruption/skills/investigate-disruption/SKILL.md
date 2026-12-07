@@ -1,6 +1,6 @@
 ---
 name: investigate-disruption
-description: Use when investigating OpenShift CI disruption end to end — a DisruptionRegression alert, a Grafana disruption dashboard URL, Prow job runs, "when did disruption start", "what made disruption worse", or "what changed between these payloads". Picks the workflow, runs the disruption skills in order with a checkpoint between them, and assembles the final report with a verdict.
+description: Use when investigating OpenShift CI disruption end to end — a DisruptionRegression alert, a Grafana disruption dashboard URL, Prow job runs, "when did disruption start", "what made disruption worse", or "what changed between these payloads". Chooses a workflow, supports unattended scan episodes, and assembles a report with a verdict.
 ---
 
 # Investigate Disruption
@@ -15,6 +15,10 @@ The entry point for disruption questions. It does no analysis itself: it chooses
 | `disruption-compare-cohorts` | What differs between before and after? |
 | `disruption-change-suspects` | What changed that could explain it? |
 | `disruption-known-issues` | Is it already tracked? |
+
+## Unattended W3 from a scan episode
+
+When the caller explicitly passes `--unattended`, read the [handoff and result contract](references/unattended.md) and invoke `unattended.py` with the episode file, output directory, wall-clock limit, and total run limit provided by the caller. Use the script's result JSON and Markdown report as the outcome. This entry uses the episode's onset window, runs without user checkpoints or optional controls, and only supports read-only Jira matching. Invalid input returns an input error. Return partial results with their verdict and budget status.
 
 ## Step 1: Choose the workflow
 

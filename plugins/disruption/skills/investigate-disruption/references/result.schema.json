@@ -1,0 +1,242 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Unattended disruption investigation result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "summary", "verdict", "budget_exhausted", "budget", "episode",
+    "percentile_deltas", "windows", "transition", "sample_counts", "cohorts",
+    "representative_prow_links", "suspects", "known_issues", "grafana_link",
+    "suggested_component", "mechanisms", "errors"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "summary": { "type": "string", "minLength": 1 },
+    "verdict": { "enum": ["explained", "partially explained", "unresolved", "within historical range"] },
+    "budget_exhausted": { "type": "boolean" },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_runs", "sippy_disruption_attempts", "exhausted"],
+      "properties": {
+        "max_runs": { "type": "integer", "minimum": 1 },
+        "sippy_disruption_attempts": { "type": "integer", "minimum": 0, "maximum": 8 },
+        "exhausted": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "enum": ["run_limit", "time_limit", "sippy_request_limit", "sippy_retry_wait_limit"] }
+        }
+      }
+    },
+    "episode": { "$ref": "#/$defs/episode" },
+    "percentile_deltas": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scan", "cohorts_seconds"],
+      "properties": {
+        "scan": { "$ref": "#/$defs/rules" },
+        "cohorts_seconds": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["P50", "P75", "P95"],
+          "properties": {
+            "P50": { "type": ["number", "null"] },
+            "P75": { "type": ["number", "null"] },
+            "P95": { "type": ["number", "null"] }
+          }
+        }
+      }
+    },
+    "windows": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["onset", "census", "before", "after"],
+      "properties": {
+        "onset": { "$ref": "#/$defs/window" },
+        "census": { "$ref": "#/$defs/window" },
+        "before": { "$ref": "#/$defs/window" },
+        "after": { "$ref": "#/$defs/window" }
+      }
+    },
+    "transition": { "type": ["string", "null"], "format": "date-time" },
+    "sample_counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scan", "scanned", "missing_measurement_or_variant", "fetch_failed", "unreliable", "before", "after"],
+      "properties": {
+        "scan": { "$ref": "#/$defs/count" },
+        "scanned": { "$ref": "#/$defs/count" },
+        "missing_measurement_or_variant": { "$ref": "#/$defs/count" },
+        "fetch_failed": { "$ref": "#/$defs/count" },
+        "unreliable": { "$ref": "#/$defs/count" },
+        "before": { "$ref": "#/$defs/sample" },
+        "after": { "$ref": "#/$defs/sample" }
+      }
+    },
+    "cohorts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["before", "after"],
+      "properties": {
+        "before": { "type": "array", "items": { "$ref": "#/$defs/run" } },
+        "after": { "type": "array", "items": { "$ref": "#/$defs/run" } }
+      }
+    },
+    "representative_prow_links": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["before", "after"],
+      "properties": {
+        "before": { "$ref": "#/$defs/links" },
+        "after": { "$ref": "#/$defs/links" }
+      }
+    },
+    "suspects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["component", "summary", "url"],
+        "properties": {
+          "component": { "type": "string" },
+          "summary": { "type": "string" },
+          "url": { "type": ["string", "null"], "format": "uri" }
+        }
+      }
+    },
+    "known_issues": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "demonstrated", "related"],
+      "properties": {
+        "status": { "enum": ["complete", "partial", "unavailable"] },
+        "demonstrated": { "type": "array", "items": { "$ref": "#/$defs/issue" } },
+        "related": { "type": "array", "items": { "$ref": "#/$defs/issue" } }
+      }
+    },
+    "jira_link": { "$ref": "#/$defs/link" },
+    "grafana_link": { "$ref": "#/$defs/link" },
+    "suggested_component": { "enum": [null, "networking", "apiserver", "node", "workloads", "etcd"] },
+    "mechanisms": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["signal", "component", "job", "before", "after"],
+        "properties": {
+          "signal": { "type": "string" },
+          "component": { "enum": ["networking", "apiserver", "node", "workloads", "etcd"] },
+          "job": { "type": "string" },
+          "before": { "$ref": "#/$defs/signal_summary" },
+          "after": { "$ref": "#/$defs/signal_summary" }
+        }
+      }
+    },
+    "errors": { "type": "array", "items": { "type": "string" } }
+  },
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0 },
+    "link": { "type": "string", "format": "uri", "pattern": "^https://" },
+    "links": { "type": "array", "items": { "$ref": "#/$defs/link" }, "uniqueItems": true },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start", "end"],
+      "properties": {
+        "start": { "type": "string", "format": "date-time" },
+        "end": { "type": "string", "format": "date-time" }
+      }
+    },
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["baseline", "lookback", "percentile", "delta_seconds"],
+        "properties": {
+          "baseline": { "enum": ["prev_ga", "14d"] },
+          "lookback": { "enum": [3, 7] },
+          "percentile": { "enum": ["P50", "P75", "P95"] },
+          "delta_seconds": { "type": "number" }
+        }
+      }
+    },
+    "episode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "Release", "BackendName", "Platform", "Architecture", "Topology", "Network", "IPMode",
+        "UpgradeType", "MasterNodesUpdated", "FeatureSet", "Relevance", "JobRuns", "ReportDate", "matched_rules"
+      ],
+      "properties": {
+        "Release": { "type": "string" },
+        "BackendName": { "type": "string" },
+        "Platform": { "type": "string" },
+        "Architecture": { "type": "string" },
+        "Topology": { "type": "string" },
+        "Network": { "type": "string" },
+        "IPMode": { "type": "string" },
+        "UpgradeType": { "type": "string" },
+        "MasterNodesUpdated": { "type": "string" },
+        "FeatureSet": { "type": "string" },
+        "Relevance": { "type": "integer", "minimum": 0, "maximum": 10 },
+        "JobRuns": { "$ref": "#/$defs/count" },
+        "ReportDate": { "type": "string", "format": "date" },
+        "matched_rules": { "$ref": "#/$defs/rules" },
+        "compare_release": { "type": "string" },
+        "episode_id": { "type": "string" },
+        "within_historical_range": { "type": "boolean" }
+      }
+    },
+    "sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["available", "selected", "analyzed"],
+      "properties": {
+        "available": { "$ref": "#/$defs/count" },
+        "selected": { "$ref": "#/$defs/count" },
+        "analyzed": { "$ref": "#/$defs/count" }
+      }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prow_id", "job", "timestamp", "seconds", "url", "analyzed"],
+      "properties": {
+        "prow_id": { "type": "string", "pattern": "^[0-9]+$" },
+        "job": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "seconds": { "type": "number" },
+        "url": { "$ref": "#/$defs/link" },
+        "analyzed": { "type": "boolean" },
+        "initial_payload": { "type": ["string", "null"] },
+        "target_payload": { "type": ["string", "null"] }
+      }
+    },
+    "issue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "url", "evidence", "signal", "accounts_for_change"],
+      "properties": {
+        "key": { "type": "string", "pattern": "^(TRT|OCPBUGS)-[1-9][0-9]*$" },
+        "url": { "$ref": "#/$defs/link" },
+        "evidence": { "type": "string", "minLength": 1 },
+        "signal": { "type": ["string", "null"] },
+        "accounts_for_change": { "type": "boolean" }
+      }
+    },
+    "signal_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runs", "of", "median", "max", "build_ids"],
+      "properties": {
+        "runs": { "$ref": "#/$defs/count" },
+        "of": { "$ref": "#/$defs/count" },
+        "median": { "type": "number" },
+        "max": { "type": "number" },
+        "build_ids": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

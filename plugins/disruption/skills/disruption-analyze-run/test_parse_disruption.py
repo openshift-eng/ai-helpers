@@ -742,5 +742,24 @@ def test_run_context_counts_stress_in_a_clean_run():
     assert "E2ETest" not in context
 
 
+def test_parser_cli_omits_blast_radius_when_only_selected_backend_disrupted(tmp_path):
+    import subprocess
+
+    timeline = tmp_path / "timeline.json"
+    timeline.write_text(json.dumps([{
+        "source": "Disruption", "level": "Warning",
+        "from": "2026-05-09T00:00:00Z", "to": "2026-05-09T00:01:00Z",
+        "locator": {"keys": {"backend-disruption-name": "kube-api-new-connections"}},
+        "message": {"humanMessage": "EOF"},
+    }]))
+    script = os.path.join(os.path.dirname(__file__), "parse_disruption.py")
+    result = subprocess.run([sys.executable, script, str(timeline), "--format", "json",
+                             "--backends", "kube-api", "--blast-radius"], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    assert data["summary"]["disruption_count"] == 1
+    assert "blast_radius" not in data
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

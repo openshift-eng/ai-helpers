@@ -1,0 +1,283 @@
+"""Exercise the documented CLI with mocked HTTP transport and fixture executables."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from test_unattended import (
+    BACKEND, JOB, NEW, OLD, SIGNAL, SYNTHETIC_JIRA_LINK, SYNTHETIC_TRT_KEY,
+    assessment_rows, episode, item, timestamp, validate,
+)
+
+CLI = Path(__file__).with_name("unattended.py").resolve()
+SYNTHETIC_RELATED_TRT_KEY = "TRT-900000002"
+
+# Patch the HTTP transport in the fresh CLI process. Unknown requests fail closed.
+HTTP_FIXTURE = r"""
+import io
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import OpenerDirector
+
+root = Path(os.environ["W3_FIXTURE_DIR"])
+mode = os.environ["W3_FIXTURE_MODE"]
+data = json.loads((root / "data.json").read_text())
+attempts = 0
+
+def open_fixture(self, request, data_arg=None, timeout=None):
+    global attempts
+    url = request if isinstance(request, str) else request.full_url
+    assert data_arg is None and (isinstance(request, str) or request.get_method() == "GET")
+    url = urlsplit(url)
+    query = parse_qs(url.query)
+    with (root / "http.jsonl").open("a") as out:
+        print(json.dumps([url.netloc, url.path, query]), file=out)
+    if url.netloc == "sippy.dptools.openshift.org" and url.path == "/api/jobs/runs":
+        items = json.loads(query["filter"][0])["items"]
+        assert query["release"] == ["5.0"] and query["sort"] == ["desc"]
+        assert {i["value"] for i in items if i["columnField"] == "variants"} == set(data["variants"])
+        lower, upper = [datetime.fromisoformat(i["value"]) for i in items if i["columnField"] == "timestamp"]
+        result = {"rows": [r for r in reversed(data["runs"])
+                           if lower < datetime.fromisoformat(r["timestamp"]) < upper][:int(query["limit"][0])]}
+    elif url.netloc == "sippy.dptools.openshift.org" and url.path == "/api/jobs/runs/disruption":
+        attempts += 1
+        ids = query["job_run_names"][0].split(",")
+        status = None
+        if mode == "quota":
+            status = 414 if len(ids) > 1 else 429 if attempts == 4 else None
+        if mode == "throttled":
+            status = 429
+        if status:
+            raise HTTPError(url.geturl(), status, "fixture",
+                            {"Retry-After": "120" if mode == "throttled" else "1"}, io.BytesIO(b"fixture"))
+        result = {"rows": [r for r in data["measurements"] if r["job_run_name"] in ids]}
+    elif url.netloc == "amd64.ocp.releases.ci.openshift.org":
+        old, new = data["payloads"]
+        assert url.path == f"/api/v1/releasestream/5.0.0-0.nightly/release/{new}"
+        assert query == {"from": [old]}
+        result = data["changelog"]
+    else:
+        raise AssertionError(f"Unexpected read {url.geturl()}")
+    return io.BytesIO(json.dumps(result).encode())
+
+OpenerDirector.open = open_fixture
+"""
+
+PROCESS_FIXTURE = r"""
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+root = Path(os.environ["W3_FIXTURE_DIR"])
+mode = os.environ["W3_FIXTURE_MODE"]
+data = json.loads((root / "data.json").read_text())
+
+def block_with_child():
+    child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (root / "descendant.pid").write_text(str(child.pid))
+    signal.pause()
+
+if Path(sys.argv[0]).name == "jira-read":
+    request = json.load(sys.stdin)
+    assert request["queries"] and all(q["tool"] == "searchJiraIssuesUsingJql" for q in request["queries"])
+    if mode == "jira-timeout":
+        block_with_child()
+    if mode == "no-credentials":
+        print(json.dumps({"complete": False, "matches": [], "reason": "credentials_unavailable"}))
+    else:
+        signal_name = request["mechanisms"][0]["signal"]
+        assert signal_name == data["mechanism"] and request["suspects"][0]["url"] == data["pr"]
+        assert request["cohorts"]["before"][0]["target_payload"].endswith(data["payloads"][0])
+        assert request["cohorts"]["after"][0]["target_payload"].endswith(data["payloads"][1])
+        print(json.dumps({"complete": True, "matches": [
+            {"key": data["jira_keys"]["demonstrated"], "classification": "demonstrated", "signal": signal_name,
+             "evidence": "The fixture supplies a verified payload edge and repeated signature.",
+             "accounts_for_change": True},
+            {"key": data["jira_keys"]["related"], "classification": "related", "evidence": "Shares the probe."},
+        ]}))
+else:
+    assert os.environ["CLOUDSDK_AUTH_DISABLE_CREDENTIALS"] == "true"
+    assert sys.argv[1] == "storage" and sys.argv[2] in ("ls", "cp")
+    action, src = sys.argv[2:4]
+    prefix = f"gs://test-platform-results-public/logs/{data['job']}/"
+    assert src.startswith(prefix)
+    bid, path = src[len(prefix):].split("/", 1)
+    with (root / "gcloud.jsonl").open("a") as out:
+        print(json.dumps([bid, action, path]), file=out)
+    if mode == "gcloud-timeout":
+        block_with_child()
+    if mode in ("quota", "throttled"):
+        sys.exit("fixture: timeline artifacts unavailable")
+    if action == "ls":
+        assert path == "artifacts/**/e2e-timelines_spyglass_*.json"
+        print(prefix + bid + "/artifacts/e2e-fixture/e2e-timelines_spyglass_1.json")
+        sys.exit(0)
+    assert sys.argv[5:] == ["--no-user-output-enabled"]
+    if path == "prowjob.json":
+        after = int(bid) >= 1006
+        old, new = data["payloads"]
+        contents = {"spec": {"pod_spec": {"containers": [{"args": ["--target=e2e-fixture"], "env": [
+            {"name": "RELEASE_IMAGE_INITIAL", "value": f"registry.example/release:{old}"},
+            {"name": "RELEASE_IMAGE_LATEST", "value": f"registry.example/release:{new if after else old}"},
+        ]}]}}}
+    elif path == "artifacts/e2e-fixture/e2e-timelines_spyglass_1.json":
+        contents = data["timelines"]["after" if int(bid) >= 1006 else "before"]
+    else:
+        assert path.startswith("artifacts/e2e-fixture/gather-extra/artifacts/")
+        assert Path(path).name in ("events.json", "configmaps.json", "releaseinfo.json", "clusterversion.json")
+        contents = {"items": []}
+    Path(sys.argv[4]).write_text(json.dumps(contents))
+"""
+
+
+@pytest.fixture
+def invoke_cli(tmp_path, episode):
+    root = tmp_path
+    pr = "https://github.com/example/ovn-kubernetes/pull/1"
+    rows = assessment_rows()
+    timeline = item("Disruption", 1, 2, {"backend-disruption-name": BACKEND}, "EOF")
+    unrelated = item("Disruption", 1, 2, {"backend-disruption-name": BACKEND + "-other"}, "EOF")
+    ovs = item("OVSVswitchdLog", 1, 2, {"node": "node-a"}, "Unreasonably long 1200ms poll interval")
+    (root / "data.json").write_text(json.dumps({
+        "job": JOB, "runs": rows, "pr": pr, "mechanism": SIGNAL, "payloads": [OLD, NEW],
+        "jira_keys": {"demonstrated": SYNTHETIC_TRT_KEY, "related": SYNTHETIC_RELATED_TRT_KEY},
+        "variants": ["Platform:azure", "Architecture:amd64", "Topology:ha", "Network:ovn",
+                     "NetworkStack:ipv4", "Upgrade:micro", "FeatureSet:default"],
+        "measurements": [{"job_run_name": row["prow_id"], "backend_name": BACKEND,
+                          "disruption_seconds": 12 if int(row["prow_id"]) >= 1006 else 0,
+                          "master_nodes_updated": "Y"} for row in rows],
+        "timelines": {"before": [unrelated], "after": [unrelated, timeline, ovs]},
+        "changelog": {"changeLogJson": {
+            "from": {"name": OLD}, "to": {"name": NEW}, "updatedImages": [
+                {"name": "ovn-kubernetes", "commits": [{"subject": "OVS change", "pullURL": pr}]},
+            ],
+        }},
+    }))
+    (root / "wire_fixture.py").write_text(HTTP_FIXTURE)
+    # Abort startup if fixture loading fails so no URL can reach a real endpoint.
+    (root / "sitecustomize.py").write_text(
+        "import os\nimport sys\ntry:\n    import wire_fixture\nexcept Exception as error:\n"
+        "    print(error, file=sys.stderr, flush=True)\n    os._exit(99)\n")
+    for name in ("gcloud", "jira-read"):
+        command = root / name
+        command.write_text("#!" + sys.executable + " -S\n" + PROCESS_FIXTURE)
+        command.chmod(0o700)
+    # Exercise the real batching loop with smaller batches only for the terminal 429 case.
+    injection = root / "sitecustomize.py"
+    with injection.open("a") as out:
+        out.write("if os.environ['W3_FIXTURE_MODE'] == 'throttled':\n"
+                  "    sys.path.insert(0, os.environ['W3_LIBRARY'])\n"
+                  "    from disruption_common import sippy\n    sippy.DISRUPTION_BATCH_SIZE = 4\n")
+
+    def run(mode, *, seconds=20, max_runs=60, jira=False):
+        case = root / "episode.json"
+        case.write_text(json.dumps(episode))
+        args = [sys.executable, str(CLI), "--episode", str(case), "--output-dir", str(root / mode),
+                "--time-limit-seconds", str(seconds), "--max-runs", str(max_runs),
+                "--cache-dir", str(root / (mode + "-cache"))]
+        if jira:
+            args += ["--jira-adapter", str(root / "jira-read")]
+        env = dict(os.environ, W3_FIXTURE_MODE=mode, W3_FIXTURE_DIR=str(root),
+                   W3_LIBRARY=str(CLI.parents[2] / "scripts"), PYTHONPATH=str(root),
+                   PATH=str(root) + os.pathsep + os.environ["PATH"])
+        process = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                 timeout=seconds + 5)
+        assert process.returncode == 0, process.stderr
+        output = Path(process.stdout.strip())
+        assert output == root / mode / "result.json", process.stdout
+        result = json.loads(output.read_text())
+        validate(result)
+        return result, output.parent
+
+    return run
+
+
+def test_documented_cli_reads_real_adapter_contracts(invoke_cli, tmp_path, episode):
+    result, directory = invoke_cli("explained", jira=True, max_runs=9)
+    assert result["verdict"] == "explained"
+    assert result["budget"]["exhausted"] == ["run_limit"] and result["sample_counts"]["scanned"] == 9
+    assert result["windows"]["onset"] == episode["onset_window"]
+    assert all(r["timestamp"] < timestamp(0) for r in result["cohorts"]["before"])
+    assert all(r["timestamp"] >= timestamp(24) for r in result["cohorts"]["after"])
+    assert result["known_issues"]["demonstrated"][0]["accounts_for_change"]
+    assert result["known_issues"]["related"][0]["key"] == SYNTHETIC_RELATED_TRT_KEY
+    assert result["suspects"][0]["url"] == "https://github.com/example/ovn-kubernetes/pull/1"
+    assert result["jira_link"] == SYNTHETIC_JIRA_LINK
+    assert len(list(directory.glob("runs/*/parsed.json"))) == 8
+    scanned = [json.loads(line) for line in (tmp_path / "http.jsonl").read_text().splitlines()]
+    assert sum(path.endswith("/runs/disruption") for _, path, _ in scanned) == 1
+    assert sum(path.startswith("/api/v1/releasestream/") for _, path, _ in scanned) == 1
+    reads = [json.loads(line) for line in (tmp_path / "gcloud.jsonl").read_text().splitlines()]
+    assert any(action == "ls" for _, action, _ in reads)
+    assert any(path.endswith("/gather-extra/artifacts/releaseinfo.json") for _, _, path in reads)
+    report = (directory / "report.md").read_text()
+    assert "**Verdict** explained" in report and "disruption-checkpoint" not in report
+
+
+def test_cli_returns_evidence_when_jira_credentials_are_unavailable(invoke_cli):
+    result, _ = invoke_cli("no-credentials", jira=True)
+    assert result["verdict"] == "partially explained"
+    assert result["known_issues"]["status"] == "unavailable" and "jira_link" not in result
+    assert "Jira read credentials unavailable" in result["errors"]
+    assert result["suspects"]
+
+
+def test_cli_stops_pending_batches_after_terminal_429(invoke_cli, tmp_path):
+    result, _ = invoke_cli("throttled")
+    assert result["budget"]["exhausted"] == ["sippy_retry_wait_limit"]
+    assert result["budget"]["sippy_disruption_attempts"] == 1
+    assert result["sample_counts"]["fetch_failed"] == 12
+    assert any("HTTP 429" in error for error in result["errors"])
+    calls = [json.loads(line) for line in (tmp_path / "http.jsonl").read_text().splitlines()]
+    assert sum(path.endswith("/runs/disruption") for _, path, _ in calls) == 1
+
+
+def test_cli_counts_splits_and_retries_toward_attempt_cap(invoke_cli, tmp_path):
+    result, _ = invoke_cli("quota")
+    assert result["budget"]["exhausted"] == ["sippy_request_limit"]
+    assert result["budget"]["sippy_disruption_attempts"] == 8
+    calls = [json.loads(line)[2]["job_run_names"] for line in (tmp_path / "http.jsonl").read_text().splitlines()
+             if json.loads(line)[1].endswith("/runs/disruption")]
+    assert len(calls) == 8 and calls[3] == calls[4]
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="checks Linux process state")
+@pytest.mark.parametrize("mode,seconds,jira", [("gcloud-timeout", 1, False), ("jira-timeout", 5, True)])
+def test_cli_deadline_cancels_external_command_and_descendant(invoke_cli, tmp_path, mode, seconds, jira):
+    start = time.monotonic()
+    pid_file = tmp_path / "descendant.pid"
+    try:
+        result, _ = invoke_cli(mode, seconds=seconds, jira=jira, max_runs=6)
+        assert time.monotonic() - start < seconds + 4
+        assert result["budget"]["exhausted"] == ["run_limit", "time_limit"]
+        assert result["verdict"] == ("partially explained" if jira else "unresolved")
+        assert pid_file.is_file(), "deadline expired before the adapter started its child"
+    finally:
+        if pid_file.is_file():
+            pid = int(pid_file.read_text())
+            path = Path("/proc") / str(pid) / "stat"
+            try:
+                running = path.read_text().rsplit(") ", 1)[1][0] != "Z"
+            except FileNotFoundError:
+                running = False
+            if running:
+                os.kill(pid, signal.SIGKILL)
+            assert not running, f"process {pid} survived the investigation deadline"
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, *sys.argv[1:]]))

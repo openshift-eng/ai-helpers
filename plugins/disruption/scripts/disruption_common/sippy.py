@@ -139,10 +139,16 @@ def _retry_after_seconds(headers, now=None):
     return None
 
 
-def _get_json(url, what):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _get_json(url, what, *, follow_redirects=True):
     """Fetch and decode JSON from url. Raises SippyError naming what was being fetched."""
     try:
-        with urllib.request.urlopen(url, timeout=60) as resp:
+        open_url = urllib.request.urlopen if follow_redirects else urllib.request.build_opener(_NoRedirect()).open
+        with open_url(url, timeout=60) as resp:
             body = resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         try:
@@ -264,16 +270,17 @@ def _fetch_timestamp_ties(release, variants, since, oldest, upper, max_runs, see
         limit *= 2
 
 
-def fetch_runs_in_window(release, variants, since, page_size=PAGE_SIZE, max_runs=None, progress=None):
+def fetch_runs_in_window(release, variants, since, page_size=PAGE_SIZE, max_runs=None, progress=None,
+                         until=None):
     """Page Sippy newest-first until the window start or a short page.
 
     max_runs=None scans the whole window. `progress`, when set, is called
     with (runs so far, oldest timestamp so far) after each page. Rows are
-    deduped by prow_id. Returns (rows, truncated).
+    deduped by prow_id. `until` is an optional exclusive upper bound.
+    Returns (rows, truncated).
     """
     seen = set()
     rows = []
-    until = None
     truncated = False
     while True:
         room = _room(rows, max_runs)
@@ -345,7 +352,7 @@ def collect_runs(release, variants, since, max_runs=None, progress=None):
     return rows, truncated
 
 
-def _fetch_disruption_batch(prow_ids):
+def _fetch_disruption_batch(prow_ids, *, follow_redirects=True):
     """Query one batch of prow IDs. Returns the raw rows list; raises SippyError.
 
     The backend_name query param is a substring filter and is intentionally
@@ -355,16 +362,21 @@ def _fetch_disruption_batch(prow_ids):
     """
     params = {"job_run_names": ",".join(str(pid) for pid in prow_ids)}
     url = "%s?%s" % (SIPPY_DISRUPTION_URL, urllib.parse.urlencode(params, safe=","))
-    return _rows(_get_json(url, "Sippy disruption API"), "Sippy disruption API")
+    data = (_get_json(url, "Sippy disruption API") if follow_redirects else
+            _get_json(url, "Sippy disruption API", follow_redirects=False))
+    return _rows(data, "Sippy disruption API")
 
 
 class _WaitBudget:
     """Seconds left to sleep on rate limits during one disruption fetch."""
 
-    def __init__(self, seconds, sleep):
-        """Track the seconds left to spend waiting on rate limits."""
+    def __init__(self, seconds, sleep, fetch_batch, on_rate_limit):
+        """Track the wait allowance and the transport used for each attempt."""
         self.remaining = max(0.0, float(seconds))
         self.sleep = sleep
+        self.fetch_batch = fetch_batch
+        self.on_rate_limit = on_rate_limit
+        self.rate_limited = False
 
 
 def _rate_limit_delay(error, attempt, budget):
@@ -387,9 +399,9 @@ def _fetch_batch_rows(prow_ids, budget, failed):
     fail are appended to `failed`, and the rows that did arrive are returned.
     """
     attempt = 0
-    while True:
+    while not budget.rate_limited:
         try:
-            return _fetch_disruption_batch(prow_ids)
+            return budget.fetch_batch(prow_ids)
         except SippyError as e:
             if e.status in _SPLIT_STATUSES and len(prow_ids) > 1:
                 half = len(prow_ids) // 2
@@ -399,13 +411,17 @@ def _fetch_batch_rows(prow_ids, budget, failed):
             if delay is None:
                 print("Warning: could not fetch disruption data for %d run(s): %s" % (len(prow_ids), e),
                       file=sys.stderr)
-                failed.extend(prow_ids)
-                return []
+                if budget.on_rate_limit is not None and e.status == 429:
+                    budget.rate_limited = True
+                    budget.on_rate_limit()
+                break
             print("  Sippy disruption API rate limit (HTTP 429); retrying in %ds (%ds of wait budget left)"
                   % (delay, budget.remaining), file=sys.stderr)
             budget.sleep(delay)
             budget.remaining -= delay
             attempt += 1
+    failed.extend(prow_ids)
+    return []
 
 
 def _seconds(value):
@@ -461,7 +477,8 @@ def _save_cache(path, cache):
 
 
 def fetch_disruption_data_with_failures(prow_ids, cache_path=None, progress=None,
-                                        max_wait=RATE_LIMIT_MAX_WAIT, sleep=time.sleep):
+                                        max_wait=RATE_LIMIT_MAX_WAIT, sleep=time.sleep, fetch_batch=None,
+                                        on_rate_limit=None):
     """Like fetch_disruption_data, but also return the IDs the API failed for.
 
     Returns (lookup, failed). `failed` lists the prow IDs whose batch still
@@ -469,7 +486,10 @@ def fetch_disruption_data_with_failures(prow_ids, cache_path=None, progress=None
     not in `lookup`, but they are not known to lack data either. An HTTP 429
     is retried with backoff, honoring Retry-After or a rate-limit reset
     header when present, while the total sleep stays within `max_wait`
-    seconds. `sleep` is injectable for tests. With `cache_path`, the cache is
+    seconds. `sleep` and `fetch_batch` are injectable for callers that also
+    enforce a deadline or request allowance. If supplied, `on_rate_limit`
+    is called once and pending batches are skipped when the wait allowance
+    cannot cover a retry. With `cache_path`, the cache is
     rewritten after every batch that returned rows, so a run that stops
     early or loses batches keeps what it fetched and a rerun asks only for
     the rest.
@@ -480,7 +500,7 @@ def fetch_disruption_data_with_failures(prow_ids, cache_path=None, progress=None
     cache = _load_cache(cache_path)
     lookup = {pid: cache[pid] for pid in ids if cache.get(pid)}
     missing = [pid for pid in ids if pid not in lookup]
-    budget = _WaitBudget(max_wait, sleep)
+    budget = _WaitBudget(max_wait, sleep, fetch_batch or _fetch_disruption_batch, on_rate_limit)
     failed = []
     cache_writable = bool(cache_path)
     for start in range(0, len(missing), DISRUPTION_BATCH_SIZE):
