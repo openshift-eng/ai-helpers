@@ -526,7 +526,7 @@ def test_suspects_use_job_aligned_images_and_two_sided_commits(stages, monkeypat
 
     monkeypatch.setattr(stages.payload_prs, "load_changelog", changelog)
     errors = []
-    suspects = w3.find_suspects(stages, cohorts, parsed, mechanisms, "amd64", None, tmp_path, errors)
+    suspects = w3.find_suspects(stages, cohorts, parsed, mechanisms, "amd64", None, tmp_path, w3.Budget(5, 60), errors)
     if mode == "one-sided":
         assert suspects == []
         assert errors == ["change suspects for job-b: no before component commit evidence for etcd"]
@@ -534,6 +534,36 @@ def test_suspects_use_job_aligned_images_and_two_sided_commits(stages, monkeypat
         assert [suspect["component"] for suspect in suspects] == ["etcd"]
         assert bool(suspects[0]["url"]) == (mode == "changelog")
         assert not errors
+
+
+def test_suspect_deadline_keeps_completed_job(stages, monkeypatch, tmp_path):
+    jobs = ("job-a", "job-b", "job-c")
+    cohorts = {side: [{"job": job, "prow_id": str(offset + i), "target_payload": payload}
+                      for i, job in enumerate(jobs)]
+               for side, offset, payload in (("before", 1, OLD), ("after", 4, NEW))}
+    parsed = {side: {run["prow_id"]: {} for run in runs} for side, runs in cohorts.items()}
+    mechanisms = [{"job": job, "component": component}
+                  for job, component in zip(jobs, ("networking", "etcd", "node"))]
+    budget = w3.Budget(5, 60)
+    calls = []
+    pr_url = "https://github.com/example/fixture-ovn/pull/1"
+
+    def changelog(before, after, *, arch, cache_dir):
+        calls.append((before, after))
+        if len(calls) == 2:
+            budget.deadline = 0
+            budget.expire()
+        assert len(calls) == 1, "changelog read attempted after deadline"
+        return {"changeLogJson": {"updatedImages": [{"name": "ovn-kubernetes",
+                 "commits": [{"subject": "fixture change", "pullURL": pr_url}]}]}}, None
+
+    monkeypatch.setattr(stages.payload_prs, "load_changelog", changelog)
+    errors = []
+    suspects = w3.find_suspects(stages, cohorts, parsed, mechanisms, "amd64", None, tmp_path, budget, errors)
+    assert [suspect["url"] for suspect in suspects] == [pr_url]
+    assert calls == [(OLD, NEW), (OLD, NEW)]
+    assert budget.reasons == {"time_limit"}
+    assert errors == ["change suspects for job-b: wall-clock time limit reached"]
 
 
 def test_schema_rejects_unstructured_result(episode, sources, tmp_path):

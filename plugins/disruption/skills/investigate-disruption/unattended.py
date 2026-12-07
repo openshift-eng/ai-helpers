@@ -399,8 +399,8 @@ def job_suspects(stages, aligned, images, arch, cache_dir, runs_dir, errors, job
     return suspects
 
 
-def find_suspects(stages, cohorts, parsed, mechanisms, arch, cache_dir, runs_dir, errors):
-    """Shortlist changes for each job's mechanisms and payload range."""
+def find_suspects(stages, cohorts, parsed, mechanisms, arch, cache_dir, runs_dir, budget, errors):
+    """Shortlist changes per job and retain completed lookups if a later job times out."""
     images_by_job = {}
     for item in mechanisms:
         images_by_job.setdefault(item["job"], set()).update(COMPONENT_IMAGES[item["component"]])
@@ -408,9 +408,13 @@ def find_suspects(stages, cohorts, parsed, mechanisms, arch, cache_dir, runs_dir
     for job, images in images_by_job.items():
         aligned = {side: [r for r in cohorts[side] if r["job"] == job and r["prow_id"] in parsed[side]]
                    for side in SIDES}
-        for suspect in job_suspects(stages, aligned, images, arch, cache_dir, runs_dir, errors, job):
+        matches = stage(budget, errors, "change suspects for %s" % job, job_suspects,
+                        stages, aligned, images, arch, cache_dir, runs_dir, errors, job, default=[])
+        for suspect in matches:
             key = (suspect["url"], None if suspect["url"] else suspect["component"])
             suspects.setdefault(key, suspect)
+        if not budget.remaining():
+            break
     return list(suspects.values())
 
 
@@ -503,8 +507,8 @@ def investigate(episode, onset, variants, stages, output, cache_dir, budget, jir
     parsed = analyze_cohorts(stages, cohorts, episode["BackendName"], output / "runs", budget, errors)
     matrix, mechanisms = stage(budget, errors, "cohort comparison", compare_evidence,
                                stages, cohorts, parsed, episode["matched_rules"], default=([], []))
-    suspects = stage(budget, errors, "change suspects", find_suspects, stages, cohorts, parsed,
-                     mechanisms, episode["Architecture"], cache_dir, output / "runs", errors, default=[])
+    suspects = find_suspects(stages, cohorts, parsed, mechanisms, episode["Architecture"],
+                             cache_dir, output / "runs", budget, errors)
     request = known_issues.build_queries(
         [episode["BackendName"]], keywords=sorted({m["signal"].split(" (", 1)[0] for m in mechanisms}),
         signals=sorted({key for key, component in (("ovs", "networking"), ("etcd", "etcd"))
