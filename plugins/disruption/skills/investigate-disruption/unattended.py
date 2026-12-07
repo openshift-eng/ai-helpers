@@ -177,17 +177,11 @@ def census_window(release, combinations, lower, upper, allowance, budget, errors
     return rows, truncated
 
 
-def collect_runs(episode, variants, onset, budget, errors, now):
+def collect_runs(episode, combinations, onset, budget, errors, now):
     """Reserve runs for both sides and the onset itself, using one run ledger."""
     start, end = onset
     radius = timedelta(days=7)
     ranges = ((start - radius, start), (start, end), (end, min(end + radius, now)))
-    census = (ranges[0][0], max(end, ranges[-1][1]))
-    try:
-        combinations = [dict(variants, **overrides) for overrides in sippy.variant_overrides(variants)]
-    except sippy.SippyError as error:
-        errors.append("Sippy run census: %s" % error)
-        return [], census
     # Unused capacity can flow to the next region. With two slots, keep the
     # before and after observations; with one slot, prefer the after region.
     seats = ((budget.max_runs + 1) // 3, budget.max_runs // 3)
@@ -217,7 +211,7 @@ def collect_runs(episode, variants, onset, budget, errors, now):
             budget.reasons.add("run_limit")
         if any(str(r.get("prow_id", "")) not in rows for r in batch):
             errors.append("Sippy run census: skipped malformed or out-of-window run records")
-    return list(rows.values()), census
+    return list(rows.values()), (ranges[0][0], max(end, ranges[-1][1]))
 
 
 def measure_runs(episode, rows, budget, errors, trend_module):
@@ -516,11 +510,11 @@ def verdict_for(episode, cohorts, transition, mechanisms, jira, budget, errors):
     return "unresolved", "The collected evidence does not establish what caused the reported increase."
 
 
-def investigate(episode, onset, variants, stages, output, cache_dir, budget, jira_adapter=None):
+def investigate(episode, onset, variants, combinations, stages, output, cache_dir, budget, jira_adapter=None):
     """Run W3 and retain the evidence and verdict reached before either ceiling."""
     errors = []
     now = datetime.now(timezone.utc)
-    rows, census = collect_runs(episode, variants, onset, budget, errors, now)
+    rows, census = collect_runs(episode, combinations, onset, budget, errors, now)
     runs, missing = measure_runs(episode, rows, budget, errors, stages.trend)
     trend_series = {"release": episode["Release"]}
     trend = stage(budget, errors, "trend", stages.trend.analyze, trend_series, runs, *census,
@@ -667,6 +661,7 @@ def main(argv=None):
     try:
         with args.episode.open() as src:
             episode, onset, variants = handoff.load_episode(json.load(src))
+        combinations = [dict(variants, **overrides) for overrides in sippy.variant_overrides(variants)]
         stages = load_stages(args.skills_dir)
         budget = Budget(args.time_limit_seconds, args.max_runs)
         output = args.output_dir.resolve()
@@ -674,11 +669,12 @@ def main(argv=None):
         if any((output / name).exists() for name in ("result.json", "report.md", "investigation.json",
                                                      "jira-queries.json")):
             raise ValueError("output directory already contains an investigation; choose a new directory")
-    except (OSError, ValueError, OverflowError) as error:
+    except (OSError, ValueError, OverflowError, sippy.SippyError) as error:
         parser.error(str(error))
     try:
         (output / "runs").mkdir(parents=True)
-        result, notes = investigate(episode, onset, variants, stages, output, args.cache_dir, budget, adapter)
+        result, notes = investigate(episode, onset, variants, combinations, stages, output, args.cache_dir,
+                                    budget, adapter)
         (output / "report.md").write_text(report(result, notes), encoding="utf-8")
         state.write_json_atomic(str(output / "result.json"), result, indent=2)
     except OSError as error:

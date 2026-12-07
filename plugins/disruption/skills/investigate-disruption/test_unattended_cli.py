@@ -50,11 +50,13 @@ def open_fixture(self, request, data_arg=None, timeout=None):
         variants = [i for i in items if i["columnField"] == "variants"]
         assert all(i["operatorValue"] == "has entry" for i in variants)
         requested = {i["value"] for i in variants}
-        if mode != "variant-selection":
+        if mode not in ("variant-selection", "census-failure"):
             assert requested == set(data["variants"])
         bounds = [i for i in items if i["columnField"] == "timestamp"]
         assert [i["operatorValue"] for i in bounds] == [">", "<"]
         assert len(items) == len(variants) + len(bounds)
+        if mode == "census-failure" and "Platform:aws" in requested:
+            raise HTTPError(url.geturl(), 503, "fixture census failure", {}, io.BytesIO(b"fixture"))
         lower, upper = [datetime.fromisoformat(i["value"]) for i in bounds]
         result = {"rows": [r for r in reversed(data["runs"])
                            if lower < datetime.fromisoformat(r["timestamp"]) < upper
@@ -193,7 +195,7 @@ def invoke_cli(tmp_path, episode):
                   "    sys.path.insert(0, os.environ['W3_LIBRARY'])\n"
                   "    from disruption_common import sippy\n    sippy.DISRUPTION_BATCH_SIZE = 4\n")
 
-    def run(mode, *, seconds=20, max_runs=60, jira=False):
+    def run(mode, *, seconds=20, max_runs=60, jira=False, expected_exit=0):
         case = root / "episode.json"
         case.write_text(json.dumps(episode))
         args = [sys.executable, str(CLI), "--episode", str(case), "--output-dir", str(root / mode),
@@ -206,7 +208,9 @@ def invoke_cli(tmp_path, episode):
                    PATH=str(root) + os.pathsep + os.environ["PATH"])
         process = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                  timeout=seconds + 5)
-        assert process.returncode == 0, process.stderr
+        assert process.returncode == expected_exit, process.stderr
+        if expected_exit:
+            return process
         output = Path(process.stdout.strip())
         assert output == root / mode / "result.json", process.stdout
         result = json.loads(output.read_text())
@@ -306,6 +310,41 @@ def test_cli_counts_master_update_mismatches_once_without_scoring_them(invoke_cl
     assert selected["1003"] == 0 and selected["1009"] == 12
     assert "4 runs lacked an exact backend measurement with the requested MasterNodesUpdated value." in (
         directory / "report.md").read_text()
+
+
+def test_cli_accepts_twenty_variant_combinations(invoke_cli, tmp_path, episode):
+    platforms = ("azure", "aws", "gcp", "fixture-a", "fixture-b")
+    networks = ("ovn", "sdn", "fixture-c", "fixture-d")
+    episode.update(Platform=",".join(platforms), Network=",".join(networks))
+    result, directory = invoke_cli("variant-selection")
+    assert result["sample_counts"]["scanned"] == 12
+    assert result["budget"]["sippy_disruption_attempts"] == 1
+    assert (directory / "report.md").is_file()
+    calls = [json.loads(line) for line in (tmp_path / "http.jsonl").read_text().splitlines()]
+    selectors = [json.loads(query["filter"][0])["items"] for _, path, query in calls if path == "/api/jobs/runs"]
+    pairs = {frozenset(i["value"] for i in items if i["value"].startswith(("Platform:", "Network:")))
+             for items in selectors}
+    assert pairs == {frozenset(("Platform:" + p, "Network:" + n)) for p in platforms for n in networks}
+
+
+def test_cli_rejects_excess_variant_combinations_without_reads_or_output(invoke_cli, tmp_path, episode):
+    episode.update(Platform="azure,aws,gcp", Network="ovn,sdn,fixture-net", Topology="ha,single,fixture-topology")
+    process = invoke_cli("variant-selection", jira=True, expected_exit=2)
+    assert "27 variant combinations exceeds limit of 20" in process.stderr
+    assert not process.stdout
+    assert not (tmp_path / "variant-selection").exists()
+    assert not (tmp_path / "http.jsonl").exists()
+    assert not (tmp_path / "gcloud.jsonl").exists()
+
+
+def test_cli_keeps_partial_results_when_a_census_query_fails(invoke_cli, episode):
+    episode["Platform"] = "azure,aws"
+    result, directory = invoke_cli("census-failure")
+    assert result["sample_counts"]["scanned"] == 12
+    assert result["sample_counts"]["before"]["available"] == result["sample_counts"]["after"]["available"] == 6
+    assert result["budget"]["sippy_disruption_attempts"] == 1
+    assert any("HTTP 503" in error for error in result["errors"])
+    assert "HTTP 503" in (directory / "report.md").read_text()
 
 
 def test_cli_stops_pending_batches_after_terminal_429(invoke_cli, tmp_path):

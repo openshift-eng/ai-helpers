@@ -237,7 +237,7 @@ def test_census_keeps_completed_page_on_failure(episode, monkeypatch, failure_ca
 
     monkeypatch.setattr(w3.sippy, "fetch_runs", fail_later)
     errors = []
-    rows, _ = w3.collect_runs(episode, variants, onset, w3.Budget(5, 1800), errors, START + timedelta(days=5))
+    rows, _ = w3.collect_runs(episode, [variants], onset, w3.Budget(5, 1800), errors, START + timedelta(days=5))
     assert {row["prow_id"] for row in rows} == {row["prow_id"] for row in before + after}
     assert errors == ["Sippy run census: fixture census failure"]
 
@@ -251,7 +251,7 @@ def test_census_confirms_regional_truncation(episode, monkeypatch, before_count)
     monkeypatch.setattr(w3.sippy, "fetch_runs", fake_census(before + after, []))
     budget = w3.Budget(5, 300)
     errors = []
-    rows, _ = w3.collect_runs(episode, variants, onset, budget, errors, START + timedelta(days=5))
+    rows, _ = w3.collect_runs(episode, [variants], onset, budget, errors, START + timedelta(days=5))
     assert {row["prow_id"] for row in rows} == {row["prow_id"] for row in before[:100] + after}
     assert budget.reasons == ({"run_limit"} if before_count > 100 else set())
     assert not errors
@@ -298,7 +298,8 @@ def test_trend_deadline_keeps_measured_cohorts(episode, stages, sources, monkeyp
     monkeypatch.setattr(stages.download, "process_run", unexpected_read)
     monkeypatch.setattr(stages.payload_prs, "load_changelog", unexpected_read)
     monkeypatch.setattr(w3, "jira_matches", unexpected_read)
-    result, _ = w3.investigate(episode, onset, variants, stages, tmp_path, None, budget, jira_adapter=Path("fixture"))
+    result, _ = w3.investigate(episode, onset, variants, [variants], stages, tmp_path, None, budget,
+                              jira_adapter=Path("fixture"))
     validate(result)
     assert result["budget"]["exhausted"] == ["time_limit"]
     assert result["percentile_deltas"]["cohorts_seconds"] == {"P50": 12, "P75": 12, "P95": 12}
