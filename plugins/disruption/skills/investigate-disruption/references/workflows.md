@@ -52,9 +52,10 @@ At any checkpoint the user can switch, and the state file carries over:
 
 For an episode from the daily disruption scan, use the [bounded unattended W3 entry](unattended.md). It accepts the scan handoff and writes a structured result for the caller.
 
-## Verdicts (W3, W4)
+## Interactive and auto verdicts (W3, W4)
 
-Every regression investigation ends with exactly one of these, at the top of the report:
+Interactive and `--auto` regression investigations end with exactly one of these at the top of the report.
+Use the [unattended verdict contract](unattended.md#output) for `--unattended`.
 
 - **Regression explained:** a candidate changed at the transition (new, or pre-existing with more impact), its mechanism is demonstrated in the after cohort and absent or weaker in the before cohort, and a change suspect or tracked fix accounts for it.
 - **Partially explained:** the mechanism is demonstrated but the triggering change is not identified, or a change is identified but its mechanism is not demonstrated in the runs.

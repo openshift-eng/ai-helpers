@@ -176,10 +176,12 @@ def collect_runs(episode, variants, onset, budget, errors, now):
         if not allowance:
             budget.reasons.add("run_limit")
             continue
+        partial_rows = []
         batch, truncated = stage(
             budget, errors, "Sippy run census", sippy.fetch_runs_in_window,
             episode["Release"], variants, lower - timedelta(microseconds=1),
-            max_runs=allowance, until=upper, default=([], False))
+            max_runs=allowance, until=upper, partial_rows=partial_rows, confirm_truncation=True,
+            default=(partial_rows, False))
         for row in batch:
             pid, job = str(row.get("prow_id", "")), row.get("job")
             if (len(rows) < budget.max_runs and BUILD_ID.fullmatch(pid) and
@@ -195,10 +197,9 @@ def collect_runs(episode, variants, onset, budget, errors, now):
     return list(rows.values()), (ranges[0][0], max(end, ranges[-1][1]))
 
 
-def measure_runs(episode, rows, cache_dir, budget, errors, trend_module):
+def measure_runs(episode, rows, budget, errors, trend_module):
     """Measure the exact backend and classify MasterNodesUpdated on its rows only."""
     ids = [str(row["prow_id"]) for row in rows]
-    cache = str(cache_dir / "disruption.json") if cache_dir else None
 
     def bounded_retry_sleep(seconds):
         try:
@@ -208,8 +209,9 @@ def measure_runs(episode, rows, cache_dir, budget, errors, trend_module):
             # unattempted IDs as lost when it tries them at the deadline.
             budget.reasons.add("time_limit")
 
+    # Keep results in memory so untimed disruption cache I/O cannot stall the run.
     lookup, failed = sippy.fetch_disruption_data_with_failures(
-        ids, cache_path=cache, max_wait=RATE_LIMIT_WAIT,
+        ids, max_wait=RATE_LIMIT_WAIT,
         sleep=bounded_retry_sleep, fetch_batch=budget.disruption_batch,
         on_rate_limit=lambda: budget.reasons.add("sippy_retry_wait_limit"))
     if failed:
@@ -343,22 +345,25 @@ def compare_evidence(stages, cohorts, parsed, rules):
                 stats["after"][key] > stats["before"][key] for key in keys):
             continue
         comparison, _ = stages.compare.build_matrix(same_job)
+        strengthened = {row["signal"] for row in comparison if row["suggested"] in ("new", "more in after")}
         for row in comparison:
-            component = component_for_signal(row["signal"])
-            if component and row["suggested"] in ("new", "more in after") and row["after"]["runs"] >= 2:
-                mechanisms.append({"signal": row["signal"], "component": component,
+            signal_name = row["signal"]
+            component = component_for_signal(signal_name)
+            if not component or signal_name not in strengthened or row["after"]["runs"] < 2:
+                continue
+            # The appearance of disruption can create overlap with an unchanged symptom.
+            if row["kind"] == "rollout":
+                context = signal_name.replace(" rollouts with disruption inside", " revision rollouts")
+            else:
+                context = signal_name.replace(" during disruption (", " (", 1)
+            if context in strengthened:
+                mechanisms.append({"signal": signal_name, "component": component,
                                    "job": job, "before": row["before"], "after": row["after"]})
     return matrix, mechanisms
 
 
-def find_suspects(stages, cohorts, parsed, mechanisms, arch, cache_dir, runs_dir, errors):
-    """Shortlist changes in components that match the measured mechanisms."""
-    if not mechanisms:
-        return []
-    images = {image for item in mechanisms for image in COMPONENT_IMAGES[item["component"]]}
-    jobs = {item["job"] for item in mechanisms}
-    aligned = {side: [r for r in cohorts[side] if r["job"] in jobs and r["prow_id"] in parsed[side]]
-               for side in SIDES}
+def job_suspects(stages, aligned, images, arch, cache_dir, runs_dir, errors, job):
+    """Shortlist component changes using one job's parsed runs."""
     releases = {side: [payloads.payload_tag(r["target_payload"]) for r in aligned[side]
                        if r.get("target_payload")] for side in SIDES}
     before = releases["before"][-1] if releases["before"] else None
@@ -373,20 +378,40 @@ def find_suspects(stages, cohorts, parsed, mechanisms, arch, cache_dir, runs_dir
                     if url and not any(s["url"] == url for s in suspects):
                         suspects.append(dict(component=component["component"], summary=pr["title"] or url, url=url))
         except stages.payload_prs.ChangelogError as error:
-            errors.append("change suspects: %s" % error)
+            errors.append("change suspects for %s: %s" % (job, error))
     if suspects:
         return suspects
-    comparable = {side: {r["prow_id"]: parsed[side][r["prow_id"]] for r in aligned[side]} for side in SIDES}
+    comparable = {side: [r["prow_id"] for r in aligned[side]] for side in SIDES}
     dirs = {bid: str(runs_dir / bid) for side in SIDES for bid in comparable[side]}
     versions, notes = stages.compare.component_versions(comparable, dirs)
     if versions is None:
-        raise ValueError(" ".join(notes))
+        errors.append("change suspects for %s: %s" % (job, " ".join(notes)))
+        return suspects
     for component in versions:
-        repo, label = component["repo"], component["label"]
-        if label == "changed" and images.intersection(component["tags"]):
-            suspects.append(dict(component=repo, summary="Component commit differs between the parsed cohorts",
-                                 url=None))
+        if component["label"] != "changed" or not images.intersection(component["tags"]):
+            continue
+        repo = component["repo"]
+        if not component["before"] or not component["after"]:
+            missing = "before" if not component["before"] else "after"
+            errors.append("change suspects for %s: no %s component commit evidence for %s" % (job, missing, repo))
+            continue
+        suspects.append(dict(component=repo, summary="Component commit differs between the parsed cohorts", url=None))
     return suspects
+
+
+def find_suspects(stages, cohorts, parsed, mechanisms, arch, cache_dir, runs_dir, errors):
+    """Shortlist changes for each job's mechanisms and payload range."""
+    images_by_job = {}
+    for item in mechanisms:
+        images_by_job.setdefault(item["job"], set()).update(COMPONENT_IMAGES[item["component"]])
+    suspects = {}
+    for job, images in images_by_job.items():
+        aligned = {side: [r for r in cohorts[side] if r["job"] == job and r["prow_id"] in parsed[side]]
+                   for side in SIDES}
+        for suspect in job_suspects(stages, aligned, images, arch, cache_dir, runs_dir, errors, job):
+            key = (suspect["url"], None if suspect["url"] else suspect["component"])
+            suspects.setdefault(key, suspect)
+    return list(suspects.values())
 
 
 def jira_matches(request, mechanisms, adapter, errors):
@@ -465,12 +490,13 @@ def investigate(episode, onset, variants, stages, output, cache_dir, budget, jir
     errors = []
     now = datetime.now(timezone.utc)
     rows, census = collect_runs(episode, variants, onset, budget, errors, now)
-    runs, missing = measure_runs(episode, rows, cache_dir, budget, errors, stages.trend)
+    runs, missing = measure_runs(episode, rows, budget, errors, stages.trend)
     trend_series = {"release": episode["Release"]}
     trend = stage(budget, errors, "trend", stages.trend.analyze, trend_series, runs, *census,
                   stages.trend.choose_bucket((census[1] - census[0]).days), "run_limit" in budget.reasons)
     selection = stage(budget, errors, "cohort selection", select_cohorts, stages, trend, runs, onset)
-    cohorts, transition, windows = selection or select_cohorts(stages, None, [], onset)
+    # Produce the partial summary from in-memory measurements even after the deadline.
+    cohorts, transition, windows = selection or select_cohorts(stages, None, runs, onset)
     for side in SIDES:
         if not cohorts[side]:
             errors.append("No usable runs for the %s cohort" % side)
@@ -598,7 +624,8 @@ def main(argv=None):
     parser.add_argument("--output-dir", required=True, type=Path, help="Directory for this investigation")
     parser.add_argument("--time-limit-seconds", required=True, type=float)
     parser.add_argument("--max-runs", required=True, type=int, help="Maximum distinct Prow runs across all stages")
-    parser.add_argument("--cache-dir", type=Path, default=Path(".work/disruption-analysis/cache"))
+    parser.add_argument("--cache-dir", type=Path, default=Path(".work/disruption-analysis/cache"),
+                        help="Cache directory for payload changelogs")
     parser.add_argument("--skills-dir", type=Path, default=HERE.parent, help="Root of the installed disruption skills")
     parser.add_argument("--jira-adapter", type=Path, help="Optional executable providing read-only Jira search")
     args = parser.parse_args(argv)

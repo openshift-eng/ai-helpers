@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 
 import unattended as w3
 
@@ -219,6 +219,93 @@ def test_wall_clock_interrupts_artifact_work(episode, stages, sources, monkeypat
     assert result["verdict"] == "unresolved" and result["sample_counts"]["after"]["selected"] == 5
 
 
+@pytest.mark.parametrize("failure_call", [2, 3], ids=["tie", "next-page"])
+def test_census_keeps_completed_page_on_failure(episode, monkeypatch, failure_call):
+    episode, onset, variants = w3.handoff.load_episode(episode)
+    before = [{"prow_id": str(i + 1), "job": JOB, "timestamp": w3.sippy.rfc3339(START - timedelta(minutes=i + 1))}
+              for i in range(500)]
+    after = assessment_rows(before=0, after=5)
+    fetch = fake_census(before + after, [])
+    calls = 0
+
+    def fail_later(*args):
+        nonlocal calls
+        calls += 1
+        if calls == failure_call:
+            raise w3.sippy.SippyError("fixture census failure")
+        return fetch(*args)
+
+    monkeypatch.setattr(w3.sippy, "fetch_runs", fail_later)
+    errors = []
+    rows, _ = w3.collect_runs(episode, variants, onset, w3.Budget(5, 1800), errors, START + timedelta(days=5))
+    assert {row["prow_id"] for row in rows} == {row["prow_id"] for row in before + after}
+    assert errors == ["Sippy run census: fixture census failure"]
+
+
+@pytest.mark.parametrize("before_count", [100, 101], ids=["full", "overflow"])
+def test_census_confirms_regional_truncation(episode, monkeypatch, before_count):
+    episode, onset, variants = w3.handoff.load_episode(episode)
+    before = [{"prow_id": str(i + 1), "job": JOB, "timestamp": w3.sippy.rfc3339(START - timedelta(minutes=i + 1))}
+              for i in range(before_count)]
+    after = assessment_rows(before=0, after=5)
+    monkeypatch.setattr(w3.sippy, "fetch_runs", fake_census(before + after, []))
+    budget = w3.Budget(5, 300)
+    errors = []
+    rows, _ = w3.collect_runs(episode, variants, onset, budget, errors, START + timedelta(days=5))
+    assert {row["prow_id"] for row in rows} == {row["prow_id"] for row in before[:100] + after}
+    assert budget.reasons == ({"run_limit"} if before_count > 100 else set())
+    assert not errors
+
+
+def test_measurements_bypass_disk_cache_and_keep_good_batch(episode, stages, sources, monkeypatch, tmp_path):
+    def empty_cache(path):
+        assert path is None
+        return {}
+
+    def unexpected_write(*args):
+        pytest.fail("unattended measurement attempted to write the cache")
+
+    monkeypatch.setattr(w3.sippy, "_load_cache", empty_cache)
+    monkeypatch.setattr(w3.sippy, "_save_cache", unexpected_write)
+    monkeypatch.setattr(w3.sippy, "DISRUPTION_BATCH_SIZE", 6)
+    fetch = w3.sippy._fetch_disruption_batch
+
+    def fail_after(ids, *, follow_redirects):
+        if all(int(bid) >= 1006 for bid in ids):
+            raise w3.sippy.SippyError("fixture measurement failure")
+        return fetch(ids, follow_redirects=follow_redirects)
+
+    monkeypatch.setattr(w3.sippy, "_fetch_disruption_batch", fail_after)
+    result, _ = run_cli(episode, tmp_path)
+    validate(result)
+    assert result["budget"]["sippy_disruption_attempts"] == 2
+    assert result["sample_counts"]["fetch_failed"] == 6
+    assert result["sample_counts"]["before"]["available"] == 6
+
+
+def test_trend_deadline_keeps_measured_cohorts(episode, stages, sources, monkeypatch, tmp_path):
+    episode, onset, variants = w3.handoff.load_episode(episode)
+    budget = w3.Budget(5, 60)
+
+    def expire(*args):
+        budget.deadline = 0
+        budget.expire()
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("external read attempted after the trend deadline")
+
+    monkeypatch.setattr(stages.trend, "analyze", expire)
+    monkeypatch.setattr(stages.download, "process_run", unexpected_read)
+    monkeypatch.setattr(stages.payload_prs, "load_changelog", unexpected_read)
+    monkeypatch.setattr(w3, "jira_matches", unexpected_read)
+    result, _ = w3.investigate(episode, onset, variants, stages, tmp_path, None, budget, jira_adapter=Path("fixture"))
+    validate(result)
+    assert result["budget"]["exhausted"] == ["time_limit"]
+    assert result["percentile_deltas"]["cohorts_seconds"] == {"P50": 12, "P75": 12, "P95": 12}
+    for side in ("before", "after"):
+        assert result["sample_counts"][side] == {"available": 6, "selected": 5, "analyzed": 0}
+
+
 def test_three_investigations_count_splits_rate_limit_and_batches(episode, stages, monkeypatch, tmp_path):
     monkeypatch.setattr(w3.sippy, "fetch_runs", fake_census(assessment_rows(), []))
     monkeypatch.setattr(stages.download, "process_run", lambda *args, **kwargs: {
@@ -332,6 +419,19 @@ def test_report_date_lag_and_already_adjusted_onset(episode):
     assert derived == (datetime(2026, 5, 3, tzinfo=timezone.utc), explicit[1])
 
 
+def test_grafana_rule_and_derived_window_are_order_independent(episode):
+    del episode["onset_window"]
+    episode["matched_rules"].append({"baseline": "14d", "lookback": 7, "percentile": "P50", "delta_seconds": 2.4})
+    links = []
+    for rules in (episode["matched_rules"], episode["matched_rules"][::-1]):
+        parsed, onset, _ = w3.handoff.load_episode(dict(episode, matched_rules=rules))
+        links.append(w3.handoff.grafana_link(parsed, onset))
+    assert links[0] == links[1]
+    query = parse_qs(urlsplit(links[0]).query)
+    assert query["var-lookback"] == ["7"] and query["var-percentile"] == ["P95"]
+    assert int(query["to"][0]) - int(query["from"][0]) == 7 * 86400 * 1000
+
+
 def test_analysis_uses_a_detected_transition_inside_onset(episode, stages):
     _, onset, _ = w3.handoff.load_episode(episode)
     rows = [{"prow_id": str(1000 + offset), "job": JOB, "timestamp": timestamp(offset)}
@@ -375,6 +475,67 @@ def test_suggestions_follow_mechanism(signal_name, component):
     assert w3.component_for_signal(signal_name) == component
 
 
+@pytest.mark.parametrize("rollout", [False, True], ids=["ovs", "rollout"])
+def test_new_overlap_with_unchanged_context_is_not_a_mechanism(episode, stages, rollout):
+    cohorts = {side: [{"job": JOB, "prow_id": str(i), "seconds": seconds} for i in ids]
+               for side, ids, seconds in (("before", (1, 2), 0), ("after", (3, 4), 12))}
+    signal = "kube-apiserver rollouts with disruption inside" if rollout else SIGNAL
+    parsed = {"before": {}, "after": {}}
+    for side, runs in cohorts.items():
+        for run in runs:
+            overlap = side == "after"
+            if rollout:
+                evidence = {"revision_rollouts": [{"operator": "kube-apiserver",
+                                                    "episode_indices": [0] if overlap else []}]}
+            else:
+                ovs = {"OVSVswitchdLog": {"max_poll_interval_ms": 1200}}
+                evidence = {"run_context": ovs, "concurrent_events": ovs if overlap else {}}
+            parsed[side][run["prow_id"]] = evidence
+
+    matrix, mechanisms = w3.compare_evidence(stages, cohorts, parsed, episode["matched_rules"])
+    assert next(row for row in matrix if row["signal"] == signal)["suggested"] == "new"
+    assert mechanisms == []
+
+
+@pytest.mark.parametrize("mode", ["changelog", "fallback", "one-sided"])
+def test_suspects_use_job_aligned_images_and_two_sided_commits(stages, monkeypatch, tmp_path, mode):
+    cohorts = {"before": [{"job": "job-a", "prow_id": "1", "target_payload": OLD},
+                          {"job": "job-b", "prow_id": "2", "target_payload": OLD}],
+               "after": [{"job": "job-b", "prow_id": "3", "target_payload": NEW},
+                         {"job": "job-a", "prow_id": "4", "target_payload": OLD}]}
+    parsed = {side: {r["prow_id"]: {} for r in runs} for side, runs in cohorts.items()}
+    mechanisms = [{"job": "job-a", "component": "networking"}, {"job": "job-b", "component": "etcd"}]
+    old_images = {"ovn-kubernetes": "old-ovn"}
+    if mode != "one-sided":
+        old_images["etcd"] = "old-etcd"
+    for bid, commits in (("1", {"ovn-kubernetes": "old-ovn"}), ("2", old_images),
+                         ("3", {"ovn-kubernetes": "new-ovn", "etcd": "new-etcd"}),
+                         ("4", {"ovn-kubernetes": "old-ovn"})):
+        path = tmp_path / bid / stages.compare.RELEASEINFO_PATH
+        path.parent.mkdir(parents=True)
+        tags = [{"name": name, "annotations": {"io.openshift.build.commit.id": commit}}
+                for name, commit in commits.items()]
+        path.write_text(json.dumps({"references": {"spec": {"tags": tags}}}))
+
+    def changelog(before, after, *, arch, cache_dir):
+        assert (before, after, arch) == (OLD, NEW, "amd64")
+        updated = [{"name": name, "commits": [{"subject": "fixture change",
+                    "pullURL": "https://github.com/example/fixture-%s/pull/1" % name}]}
+                   for name in ("ovn-kubernetes", "etcd")] if mode == "changelog" else []
+        return {"changeLogJson": {"updatedImages": updated}}, None
+
+    monkeypatch.setattr(stages.payload_prs, "load_changelog", changelog)
+    errors = []
+    suspects = w3.find_suspects(stages, cohorts, parsed, mechanisms, "amd64", None, tmp_path, errors)
+    if mode == "one-sided":
+        assert suspects == []
+        assert errors == ["change suspects for job-b: no before component commit evidence for etcd"]
+    else:
+        assert [suspect["component"] for suspect in suspects] == ["etcd"]
+        assert bool(suspects[0]["url"]) == (mode == "changelog")
+        assert not errors
+
+
 def test_schema_rejects_unstructured_result(episode, sources, tmp_path):
     result, _ = run_cli(episode, tmp_path)
     validate(result)
@@ -382,6 +543,10 @@ def test_schema_rejects_unstructured_result(episode, sources, tmp_path):
     invalid["sample_counts"]["before"]["analyzed"] = -1
     schema = Draft202012Validator(json.loads(SCHEMA_PATH.read_text()))
     assert not schema.is_valid(invalid)
+    for field, value, format_name in (("transition", "yesterday", "date-time"),
+                                      ("grafana_link", "https://example.com/not a URI", "uri")):
+        with pytest.raises(ValidationError, match=f"is not a '{format_name}'"):
+            validate(dict(result, **{field: value}))
 
 
 if __name__ == "__main__":

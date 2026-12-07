@@ -364,6 +364,13 @@ def test_extract_disruptions_exact_backend_names():
     assert [event["backend"] for event in result] == ["kube-api-new-connections"]
 
 
+@pytest.mark.parametrize("selectors", ["kube-api", ["kube-api"]])
+def test_extract_disruptions_exact_selectors_are_literal(selectors):
+    items = [_disruption_item(name) for name in ("kube-api", "kube", "kube-api-new-connections")]
+    assert [event["backend"] for event in extract_disruptions(items, selectors, exact=True)] == ["kube-api"]
+    assert [event["backend"] for event in extract_disruptions(items, selectors)] == ["kube-api-new-connections"]
+
+
 def test_blast_radius_compact_format():
     disruptions = [
         {"backend": "kube-api-new-connections", "backend_type": "non-cache"},
@@ -742,23 +749,25 @@ def test_run_context_counts_stress_in_a_clean_run():
     assert "E2ETest" not in context
 
 
-def test_parser_cli_omits_blast_radius_when_only_selected_backend_disrupted(tmp_path):
+@pytest.mark.parametrize("other_backend", [None, "host-to-host-new-connections"])
+def test_parser_cli_blast_radius_contains_only_unselected_backends(tmp_path, other_backend):
     import subprocess
 
     timeline = tmp_path / "timeline.json"
-    timeline.write_text(json.dumps([{
-        "source": "Disruption", "level": "Warning",
-        "from": "2026-05-09T00:00:00Z", "to": "2026-05-09T00:01:00Z",
-        "locator": {"keys": {"backend-disruption-name": "kube-api-new-connections"}},
-        "message": {"humanMessage": "EOF"},
-    }]))
+    items = [_disruption_item("kube-api-new-connections")]
+    if other_backend:
+        items.append(_disruption_item(other_backend))
+    timeline.write_text(json.dumps(items))
     script = os.path.join(os.path.dirname(__file__), "parse_disruption.py")
     result = subprocess.run([sys.executable, script, str(timeline), "--format", "json",
                              "--backends", "kube-api", "--blast-radius"], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
     assert data["summary"]["disruption_count"] == 1
-    assert "blast_radius" not in data
+    if other_backend:
+        assert [row["backend"] for row in data["blast_radius"]["backends"]] == [other_backend]
+    else:
+        assert "blast_radius" not in data
 
 
 if __name__ == "__main__":

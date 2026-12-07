@@ -190,13 +190,14 @@ def split_backends(value):
     return [part.strip() for part in str(value).split(",") if part.strip()]
 
 
-def expand_backend_selectors(selectors):
+def expand_backend_selectors(selectors, *, exact=False):
     """Return the exact backend names a selector or list of selectors scores.
 
     A name that already ends in -new-connections or -reused-connections matches
     only itself. A bare base name matches only those two connection variants.
     Derived probes (localhost, http1/http2, service-network, internal-lb) and
     cache-* backends match only when their exact name was requested.
+    With `exact=True`, keep each selector as a literal backend name.
     """
     if isinstance(selectors, str):
         selectors = [selectors]
@@ -204,7 +205,7 @@ def expand_backend_selectors(selectors):
     for selector in selectors or []:
         if not selector:
             continue
-        if selector.endswith(_CONNECTION_SUFFIXES):
+        if exact or selector.endswith(_CONNECTION_SUFFIXES):
             names.add(selector)
         else:
             for suffix in _CONNECTION_SUFFIXES:
@@ -401,7 +402,7 @@ def disruption_peak(disruption_entries, selectors, *, exact=False):
     job does not measure them, or the name is misspelled). A measured backend
     has a row even at 0s, so a missing one is unknown, not 0s.
     """
-    allowed = set(selectors) if exact else expand_backend_selectors(selectors)
+    allowed = expand_backend_selectors(selectors, exact=exact)
     if not disruption_entries:
         return None, None
     best_secs = None

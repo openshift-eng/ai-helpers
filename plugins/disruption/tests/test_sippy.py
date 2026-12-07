@@ -306,6 +306,22 @@ def test_fetch_runs_in_window_keeps_equal_timestamps_across_page_boundary(mock_f
     assert tie_calls[0][0][2] > 2
 
 
+@pytest.mark.parametrize("extra", [None, "tie", "older"])
+def test_confirmed_truncation_checks_ties_and_older_runs(extra):
+    page = [{"prow_id": "1", "timestamp": "2026-10-02T00:00:00Z"},
+            {"prow_id": "2", "timestamp": "2026-10-01T00:00:00Z"}]
+    tie = [page[-1]]
+    if extra == "tie":
+        tie.append({"prow_id": "3", "timestamp": page[-1]["timestamp"]})
+    older = [{"prow_id": "3", "timestamp": "2026-09-30T00:00:00Z"}] if extra == "older" else []
+    with patch.object(sippy, "fetch_runs", side_effect=[page, tie, older]) as fetch:
+        rows, truncated = fetch_runs_in_window("5.0", {}, SINCE, page_size=2, max_runs=2,
+                                               confirm_truncation=True)
+    assert rows == page
+    assert truncated == (extra is not None)
+    assert [call.args[2] for call in fetch.call_args_list] == ([2, 2] if extra == "tie" else [2, 2, 1])
+
+
 @patch("disruption_common.sippy.fetch_runs")
 def test_fetch_runs_in_window_stops_at_window_start(mock_fetch_runs):
     since = datetime.datetime(2026, 9, 28, tzinfo=datetime.timezone.utc)

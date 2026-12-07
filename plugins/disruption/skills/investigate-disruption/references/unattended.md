@@ -13,16 +13,18 @@ python3 plugins/disruption/skills/investigate-disruption/unattended.py \
 
 Run the entry with the complete disruption plugin on a POSIX host. When skills are
 installed separately, pass `--skills-dir` pointing to the directory containing their
-named subdirectories. Artifact collection uses anonymous `gcloud` reads. Keep
-the same `--cache-dir` across serial investigations to reuse measurements
-(default `.work/disruption-analysis/cache`). Use a fresh output directory for
-each invocation.
+named subdirectories. Artifact collection uses anonymous `gcloud` reads.
+`--cache-dir` stores payload changelogs (default `.work/disruption-analysis/cache`).
+The runner keeps disruption measurements in memory for each invocation. Use a
+fresh output directory each time.
 
 ## Input
 
 Use one normalized scan series per JSON file. The V5 column names retain their case
 and values. Supply one matched-rule object per baseline, lookback and percentile,
-with the scan's signed delta in seconds. The first rule controls the Grafana view.
+with the scan's signed delta in seconds. The Grafana view uses the longest
+lookback and, among tied rules, the highest percentile. An explicit onset
+window still sets the view's absolute time range.
 `compare_release` is required for `prev_ga` and optional for `14d`.
 
 ```json
@@ -63,21 +65,28 @@ with the scan's signed delta in seconds. The first rule controls the Grafana vie
 
 ## Stages and ceilings
 
-The runner reserves census capacity before, within, and after onset. All stages
-reuse those distinct run IDs. The trend ranks practical increases within the onset.
+The runner reserves census capacity before, within, and after onset. A census
+read can look one unseen run beyond a region's allocation to confirm truncation
+without adding the run to the investigation. Completed census rows remain
+available if a later page fails. All stages reuse the retained run IDs. The
+trend ranks practical increases within the onset.
 If none qualifies, cohorts use observations strictly before the onset and at or
 after its end. The cohort selector prefers jobs present on both sides, with up to
 five runs per side. The runner collects and compares available timeline evidence
 and shortlists payload changes in implicated components. It skips platform and
 release controls. Unattended timeline comparisons use exact probes and overlapping
-events. A component suggestion requires a repeatable signal in an aligned job with
-an increase in a matched percentile. A listed candidate or component change is
-evidence to investigate and does not establish the triggering change.
+events. A component suggestion requires a repeatable overlapping signal, a
+corresponding increase in run-wide evidence, and an increase in a matched
+percentile for the same job. Payload and component comparisons use that job's
+runs. A commit difference requires commit evidence on both sides. A listed
+candidate or component change is evidence to investigate and does not establish
+the triggering change.
 
 Each blocking stage uses the same wall-clock deadline, including artifact
 downloads, parsing, rate-limit waits, and an optional Jira adapter. Local result
 serialization follows the deadline. A timeout cancels the artifact or Jira
-process group. Cache hits need no disruption request.
+process group. If trend analysis times out, the runner uses completed
+measurements to summarize the cohorts around onset.
 Unattended mode makes up to eight disruption endpoint attempts, including batch
 splits and retries, and waits up to 15 seconds total for HTTP 429 backoff within
 that deadline. Pending batches are skipped if a server-directed retry does not

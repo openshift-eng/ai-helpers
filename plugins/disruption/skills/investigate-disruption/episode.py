@@ -51,6 +51,11 @@ def report_window(report_day, lookback):
     return report_day - timedelta(days=lookback), report_day
 
 
+def dashboard_rule(episode):
+    """Choose the longest lookback, with the highest percentile on a tie."""
+    return max(episode["matched_rules"], key=lambda rule: (rule["lookback"], rule["percentile"]))
+
+
 def load_episode(raw):
     """Return the normalized handoff, onset bounds, and Sippy variants."""
     if not isinstance(raw, dict):
@@ -108,7 +113,7 @@ def load_episode(raw):
     else:
         # The last observed day is ReportDate - 1. The exclusive upper bound
         # is midnight on ReportDate, so May 10 covers May 9 for one day.
-        days = max(rule["lookback"] for rule in episode["matched_rules"])
+        days = dashboard_rule(episode)["lookback"]
         start, end = report_window(report_day, days)
     if end - start > timedelta(days=90):
         raise ValueError("onset_window must span no more than 90 days")
@@ -121,8 +126,8 @@ def load_episode(raw):
 
 
 def grafana_link(episode, onset):
-    """Link to the dashboard with the first matched rule and the observation window."""
-    rule = episode["matched_rules"][0]
+    """Link to the dashboard with the selected rule and the observation window."""
+    rule = dashboard_rule(episode)
     params = {"orgId": 1, "var-percentile": rule["percentile"], "var-lookback": rule["lookback"],
               "from": int(onset[0].timestamp() * 1000), "to": int(onset[1].timestamp() * 1000)}
     params.update({"var-" + name: episode[column] for name, column in DASHBOARD_FIELDS.items()})

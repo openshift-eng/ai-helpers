@@ -61,6 +61,7 @@ else:
 
 from disruption_common.intervals import backend_matches_filter, load_items  # noqa: E402
 from disruption_common.payloads import extract_payloads, payload_tag, payloads_from_clusterversion  # noqa: E402
+from disruption_common.series import expand_backend_selectors  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +99,7 @@ def fmt_ts(dt):
 
 def extract_disruptions(items, backend_filter=None, *, exact=False):
     """Extract disruption Error/Warning events, optionally filtered by backend names."""
+    selected = expand_backend_selectors(backend_filter, exact=exact)
     results = []
     for item in items:
         if item.get("source") != "Disruption":
@@ -110,10 +112,8 @@ def extract_disruptions(items, backend_filter=None, *, exact=False):
         if not backend:
             continue
 
-        if backend_filter:
-            selected = backend in backend_filter if exact else backend_matches_filter(backend, backend_filter)
-            if not selected:
-                continue
+        if backend_filter and backend not in selected:
+            continue
 
         disruption_path = keys.get("disruption", "")
         src_node, dst_node, dst_endpoint = parse_disruption_path(disruption_path)

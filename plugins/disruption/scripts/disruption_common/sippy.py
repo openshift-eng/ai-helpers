@@ -206,7 +206,7 @@ def _room(rows, max_runs):
     return None if max_runs is None else max_runs - len(rows)
 
 
-def _take_unseen(batch, seen, rows, max_runs):
+def _take_unseen(batch, seen, rows, max_runs, *, confirm_truncation=False):
     """Append unseen rows. Returns (oldest timestamp, truncated).
 
     Rows whose timestamp does not parse are kept but do not count toward the
@@ -218,20 +218,23 @@ def _take_unseen(batch, seen, rows, max_runs):
         ts = parse_timestamp(row.get("timestamp", ""))
         if ts != _EPOCH and (oldest is None or ts < oldest):
             oldest = ts
+        pid = str(row.get("prow_id", ""))
+        if confirm_truncation and (not pid or pid in seen):
+            continue
         if max_runs is not None and len(rows) >= max_runs:
             truncated = True
             break
-        pid = str(row.get("prow_id", ""))
         if pid and pid not in seen:
             seen.add(pid)
             rows.append(row)
-            if max_runs is not None and len(rows) >= max_runs:
+            if not confirm_truncation and max_runs is not None and len(rows) >= max_runs:
                 truncated = True
                 break
     return oldest, truncated
 
 
-def _fetch_timestamp_ties(release, variants, since, oldest, upper, max_runs, seen, rows, page_size):
+def _fetch_timestamp_ties(release, variants, since, oldest, upper, max_runs, seen, rows, page_size,
+                          *, confirm_truncation=False):
     """Fetch runs that share `oldest` and did not fit on the page that ended there.
 
     Sippy has no offset, so `timestamp < oldest` alone would drop the rest of
@@ -248,14 +251,13 @@ def _fetch_timestamp_ties(release, variants, since, oldest, upper, max_runs, see
         lower = since
     tie_filter = build_sippy_filter(variants, lower, upper)
     room = _room(rows, max_runs)
-    if room is not None and room <= 0:
+    if room is not None and room <= 0 and not confirm_truncation:
         return True
     already = sum(1 for row in rows if parse_timestamp(row.get("timestamp", "")) == oldest)
     if room is not None:
-        batch = fetch_runs(release, tie_filter, room + already)
-        if not batch:
-            return False
-        _oldest, truncated = _take_unseen(batch, seen, rows, max_runs)
+        batch = fetch_runs(release, tie_filter, room + already + int(confirm_truncation))
+        _oldest, truncated = _take_unseen(batch, seen, rows, max_runs,
+                                          confirm_truncation=confirm_truncation)
         return truncated
 
     limit = page_size + already
@@ -271,27 +273,31 @@ def _fetch_timestamp_ties(release, variants, since, oldest, upper, max_runs, see
 
 
 def fetch_runs_in_window(release, variants, since, page_size=PAGE_SIZE, max_runs=None, progress=None,
-                         until=None):
+                         until=None, *, partial_rows=None, confirm_truncation=False):
     """Page Sippy newest-first until the window start or a short page.
 
     max_runs=None scans the whole window. `progress`, when set, is called
     with (runs so far, oldest timestamp so far) after each page. Rows are
     deduped by prow_id. `until` is an optional exclusive upper bound.
-    Returns (rows, truncated).
+    Returns (rows, truncated). A caller-provided empty `partial_rows` list
+    receives rows as they arrive, even if a later request raises. With
+    `confirm_truncation`, reads can look one unseen run beyond the quota to
+    distinguish a full window from truncation without retaining that run.
     """
     seen = set()
-    rows = []
+    rows = [] if partial_rows is None else partial_rows
     truncated = False
     while True:
         room = _room(rows, max_runs)
-        if room is not None and room <= 0:
+        if room is not None and room <= 0 and not confirm_truncation:
             truncated = True
             break
-        request_limit = page_size if room is None else min(page_size, room)
+        request_limit = page_size if room is None else min(page_size, room + int(confirm_truncation))
         batch = fetch_runs(release, build_sippy_filter(variants, since, until), request_limit)
         if not batch:
             break
-        oldest, truncated = _take_unseen(batch, seen, rows, max_runs)
+        oldest, truncated = _take_unseen(batch, seen, rows, max_runs,
+                                         confirm_truncation=confirm_truncation)
         if progress:
             progress(len(rows), oldest)
         if truncated or len(batch) < request_limit:
@@ -302,7 +308,8 @@ def fetch_runs_in_window(release, variants, since, page_size=PAGE_SIZE, max_runs
             break
         newer = [ts for ts in (parse_timestamp(row.get("timestamp", "")) for row in batch) if ts > oldest]
         upper = min(newer) if newer else until
-        if _fetch_timestamp_ties(release, variants, since, oldest, upper, max_runs, seen, rows, page_size):
+        if _fetch_timestamp_ties(release, variants, since, oldest, upper, max_runs, seen, rows, page_size,
+                                 confirm_truncation=confirm_truncation):
             truncated = True
             break
         until = oldest

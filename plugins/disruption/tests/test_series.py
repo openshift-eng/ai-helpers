@@ -137,6 +137,14 @@ def test_disruption_peak_uses_exact_names_only():
     assert filter_disruption_data({"1": entries}, ["kube-api-new-connections"]) == {"1": entries[2:]}
 
 
+@pytest.mark.parametrize("selectors", ["kube-api", ["kube-api"]])
+def test_disruption_peak_exact_selectors_are_literal(selectors):
+    entries = [{"backend_name": name, "disruption_seconds": seconds}
+               for name, seconds in (("kube-api", 4), ("kube-api-new-connections", 80), ("k", 90))]
+    assert disruption_peak(entries, selectors, exact=True) == (4, "kube-api")
+    assert disruption_peak(entries, selectors) == (80, "kube-api-new-connections")
+
+
 def test_parse_grafana_url_extracts_vars():
     url = (
         "https://grafana-loki.ci.openshift.org/d/gEdw_aLvk/"
