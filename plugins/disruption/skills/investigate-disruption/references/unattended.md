@@ -59,15 +59,19 @@ window still sets the view's absolute time range.
   the UTC observation interval from the longest matched lookback. Midnight on
   `ReportDate` is the exclusive end. A one-day value reported May 10 covers May 9.
 - Sippy receives `Upgrade` from `UpgradeType`, `NetworkStack` from `IPMode`,
-  and the other job variant keys as supplied. A comma in a variant is literal.
+  and the other job variant keys as supplied. Commas in those job variants
+  separate exact alternatives. Each combination uses a Sippy query
+  that requires all its variant values. The runner supports up to 20
+  combinations and applies the run limit to the merged, deduplicated census.
   Only exact backend rows and exact `MasterNodesUpdated` values can score a run.
-  There is no OS filter, including when the caller supplies extra fields.
+  The runner applies no OS filter, including when the caller supplies extra fields.
 
 ## Stages and ceilings
 
-The runner reserves census capacity before, within, and after onset. A census
-read can look one unseen run beyond a region's allocation to confirm truncation
-without adding the run to the investigation. Completed census rows remain
+The runner reserves census capacity before, within, and after onset. For each
+variant combination, a census read can look one unseen run beyond a region's
+allocation to confirm truncation. The runner keeps the newest distinct runs
+across combinations within each allocation. Completed census rows remain
 available if a later page fails. All stages reuse the retained run IDs. The
 trend ranks practical increases within the onset.
 If none qualifies, cohorts use observations strictly before the onset and at or
@@ -144,6 +148,9 @@ mean at least one cohort supplied no samples. `transition` is null when the
 trend could not establish a practical increase inside the onset window.
 `windows.census` describes the requested census interval. Cohort links and
 counts show which runs were selected and which had usable timeline evidence.
+`sample_counts.missing_measurement_or_variant` counts each run without an
+exact backend measurement for the requested `MasterNodesUpdated` value once.
+The report shows this count. Failed measurement requests count separately.
 
 A partial or exhausted run still exits 0 with its best verdict, affected
 counts, and errors. `budget_exhausted` is true when a ceiling restricts

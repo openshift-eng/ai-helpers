@@ -155,11 +155,39 @@ def stage(budget, errors, name, action, *args, default=None, **kwargs):
     return default
 
 
+def census_window(release, combinations, lower, upper, allowance, budget, errors):
+    """Merge exact Sippy queries and keep the newest distinct runs within one allocation."""
+    rows = []
+    truncated = False
+    for variants in combinations:
+        if not budget.remaining():
+            budget.reasons.add("time_limit")
+            break
+        partial_rows = []
+        batch, clipped = stage(
+            budget, errors, "Sippy run census", sippy.fetch_runs_in_window, release, variants,
+            lower - timedelta(microseconds=1), max_runs=allowance, until=upper,
+            partial_rows=partial_rows, confirm_truncation=True, default=(partial_rows, False))
+        by_id = {str(row["prow_id"]): row for row in rows}
+        for row in batch:
+            by_id.setdefault(str(row["prow_id"]), row)
+        rows = sorted(by_id.values(), key=lambda row: sippy.parse_timestamp(row.get("timestamp")), reverse=True)
+        truncated = truncated or clipped or len(rows) > allowance
+        del rows[allowance:]
+    return rows, truncated
+
+
 def collect_runs(episode, variants, onset, budget, errors, now):
     """Reserve runs for both sides and the onset itself, using one run ledger."""
     start, end = onset
     radius = timedelta(days=7)
     ranges = ((start - radius, start), (start, end), (end, min(end + radius, now)))
+    census = (ranges[0][0], max(end, ranges[-1][1]))
+    try:
+        combinations = [dict(variants, **overrides) for overrides in sippy.variant_overrides(variants)]
+    except sippy.SippyError as error:
+        errors.append("Sippy run census: %s" % error)
+        return [], census
     # Unused capacity can flow to the next region. With two slots, keep the
     # before and after observations; with one slot, prefer the after region.
     seats = ((budget.max_runs + 1) // 3, budget.max_runs // 3)
@@ -176,12 +204,7 @@ def collect_runs(episode, variants, onset, budget, errors, now):
         if not allowance:
             budget.reasons.add("run_limit")
             continue
-        partial_rows = []
-        batch, truncated = stage(
-            budget, errors, "Sippy run census", sippy.fetch_runs_in_window,
-            episode["Release"], variants, lower - timedelta(microseconds=1),
-            max_runs=allowance, until=upper, partial_rows=partial_rows, confirm_truncation=True,
-            default=(partial_rows, False))
+        batch, truncated = census_window(episode["Release"], combinations, lower, upper, allowance, budget, errors)
         for row in batch:
             pid, job = str(row.get("prow_id", "")), row.get("job")
             if (len(rows) < budget.max_runs and BUILD_ID.fullmatch(pid) and
@@ -194,7 +217,7 @@ def collect_runs(episode, variants, onset, budget, errors, now):
             budget.reasons.add("run_limit")
         if any(str(r.get("prow_id", "")) not in rows for r in batch):
             errors.append("Sippy run census: skipped malformed or out-of-window run records")
-    return list(rows.values()), (ranges[0][0], max(end, ranges[-1][1]))
+    return list(rows.values()), census
 
 
 def measure_runs(episode, rows, budget, errors, trend_module):
@@ -222,6 +245,7 @@ def measure_runs(episode, rows, budget, errors, trend_module):
     wanted = episode["MasterNodesUpdated"]
     failed_ids = set(failed)
     missing = 0
+    mismatched = 0
     selected_rows = []
     selected = {}
     for row in rows:
@@ -234,13 +258,16 @@ def measure_runs(episode, rows, budget, errors, trend_module):
                              [e for e in lookup.get(pid, ()) if e.get("backend_name") != backend])
         elif not values or values <= {None, ""}:
             missing += 1
+        else:
+            mismatched += 1
+    # Known opposite-variant rows are expected exclusions, not missing data for verdicts.
     if missing:
         errors.append("%d run(s) had no exact backend measurement or no MasterNodesUpdated value" % missing)
     runs = trend_module.build_runs(selected_rows, selected, [backend], failed=failed, exact=True)
     for run in runs:
         run["url"] = "https://prow.ci.openshift.org/view/gs/%s/logs/%s/%s" % (
             gcs.GCS_BUCKET, quote(run["job"], safe=""), quote(run["prow_id"], safe=""))
-    return runs, missing
+    return runs, missing + mismatched
 
 
 def select_cohorts(stages, trend, runs, onset):
@@ -593,6 +620,10 @@ def report(result, notes):
     out += ["", "## Cohorts", "",
             "Scanned %d job runs. The scan reported %d samples." %
             (result["sample_counts"]["scanned"], result["sample_counts"]["scan"]), ""]
+    missing = result["sample_counts"]["missing_measurement_or_variant"]
+    if missing:
+        out += ["%d runs lacked an exact backend measurement with the requested MasterNodesUpdated value." % missing,
+                ""]
     for side in SIDES:
         counts = result["sample_counts"][side]
         out += ["### %s" % side.capitalize(), "",

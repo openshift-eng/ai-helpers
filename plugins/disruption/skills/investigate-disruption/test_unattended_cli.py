@@ -43,12 +43,22 @@ def open_fixture(self, request, data_arg=None, timeout=None):
     with (root / "http.jsonl").open("a") as out:
         print(json.dumps([url.netloc, url.path, query]), file=out)
     if url.netloc == "sippy.dptools.openshift.org" and url.path == "/api/jobs/runs":
-        items = json.loads(query["filter"][0])["items"]
+        filters = json.loads(query["filter"][0])
+        items = filters["items"]
         assert query["release"] == ["5.0"] and query["sort"] == ["desc"]
-        assert {i["value"] for i in items if i["columnField"] == "variants"} == set(data["variants"])
-        lower, upper = [datetime.fromisoformat(i["value"]) for i in items if i["columnField"] == "timestamp"]
+        assert filters["linkOperator"] == "and"
+        variants = [i for i in items if i["columnField"] == "variants"]
+        assert all(i["operatorValue"] == "has entry" for i in variants)
+        requested = {i["value"] for i in variants}
+        if mode != "variant-selection":
+            assert requested == set(data["variants"])
+        bounds = [i for i in items if i["columnField"] == "timestamp"]
+        assert [i["operatorValue"] for i in bounds] == [">", "<"]
+        assert len(items) == len(variants) + len(bounds)
+        lower, upper = [datetime.fromisoformat(i["value"]) for i in bounds]
         result = {"rows": [r for r in reversed(data["runs"])
-                           if lower < datetime.fromisoformat(r["timestamp"]) < upper][:int(query["limit"][0])]}
+                           if lower < datetime.fromisoformat(r["timestamp"]) < upper
+                           and requested.issubset(r.get("variants", data["variants"]))][:int(query["limit"][0])]}
     elif url.netloc == "sippy.dptools.openshift.org" and url.path == "/api/jobs/runs/disruption":
         attempts += 1
         ids = query["job_run_names"][0].split(",")
@@ -236,11 +246,74 @@ def test_cli_returns_evidence_when_jira_credentials_are_unavailable(invoke_cli):
     assert result["suspects"]
 
 
+@pytest.mark.parametrize("platform,network,expected_ids", [
+    ("azure", "ovn", {"1000", "1002", "1006", "1008"}),
+    ("azure,aws", "ovn,sdn", {"1002", "1003", "1006", "1007", "1008", "1009"}),
+], ids=["single", "alternatives"])
+def test_cli_selects_exact_variant_combinations(invoke_cli, tmp_path, episode, platform, network, expected_ids):
+    episode.update(Platform=platform, Network=network, OS="ignored")
+    path = tmp_path / "data.json"
+    data = json.loads(path.read_text())
+    common = {entry for entry in data["variants"] if not entry.startswith(("Platform:", "Network:", "Topology:"))}
+    variants_by_run = [
+        {"Platform:azure", "Network:ovn", "Topology:ha", "OS:fixture-a"},
+        {"Platform:aws", "Network:sdn", "Topology:ha", "OS:fixture-b"},
+        {"Platform:aws", "Platform:azure", "Network:ovn", "Topology:ha", "OS:fixture-b"},
+        {"Platform:azure", "Network:sdn", "Topology:ha", "OS:fixture-a"},
+        {"Platform:gcp", "Network:ovn", "Topology:ha", "OS:fixture-a"},
+        {"Platform:azure", "Network:sdn", "Topology:single", "OS:fixture-b"},
+    ]
+    for i, run in enumerate(data["runs"]):
+        run["variants"] = sorted(common | variants_by_run[i % len(variants_by_run)])
+    path.write_text(json.dumps(data))
+
+    result, _ = invoke_cli("variant-selection", max_runs=6)
+    assert result["episode"]["Platform"] == platform and result["episode"]["Network"] == network
+    assert result["sample_counts"]["scanned"] == len(expected_ids)
+    assert result["budget"]["exhausted"] == (["run_limit"] if "," in platform else [])
+    assert result["budget"]["sippy_disruption_attempts"] == 1
+    calls = [json.loads(line) for line in (tmp_path / "http.jsonl").read_text().splitlines()]
+    filters = [json.loads(query["filter"][0])["items"] for _, path, query in calls if path == "/api/jobs/runs"]
+    assert {frozenset(i["value"] for i in items if i["columnField"] == "variants") for items in filters} == {
+        frozenset(common | {"Platform:" + p, "Network:" + n, "Topology:ha"})
+        for p in platform.split(",") for n in network.split(",")
+    }
+    measured, = [query["job_run_names"][0].split(",") for _, path, query in calls if path.endswith("/disruption")]
+    assert set(measured) == expected_ids and len(measured) == len(expected_ids)
+
+
+def test_cli_counts_master_update_mismatches_once_without_scoring_them(invoke_cli, tmp_path):
+    path = tmp_path / "data.json"
+    data = json.loads(path.read_text())
+    rows = {row["job_run_name"]: row for row in data["measurements"]}
+    for bid in ("1000", "1006"):
+        rows[bid]["master_nodes_updated"] = "N"
+        data["measurements"].append(dict(rows[bid], disruption_seconds=200))
+    rows["1001"]["backend_name"] = BACKEND + "-other"
+    del rows["1002"]["master_nodes_updated"]
+    for bid in ("1003", "1009"):
+        data["measurements"].append(dict(rows[bid], master_nodes_updated="N", disruption_seconds=200))
+    path.write_text(json.dumps(data))
+
+    result, directory = invoke_cli("master-update")
+    counts = result["sample_counts"]
+    assert counts["scanned"] == 12 and counts["missing_measurement_or_variant"] == 4
+    assert counts["fetch_failed"] == 0 and result["budget"]["sippy_disruption_attempts"] == 1
+    assert counts["before"]["available"] == 3 and counts["after"]["available"] == 5
+    assert "2 run(s) had no exact backend measurement or no MasterNodesUpdated value" in result["errors"]
+    selected = {r["prow_id"]: r["seconds"] for side in ("before", "after") for r in result["cohorts"][side]}
+    assert not {"1000", "1001", "1002", "1006"} & selected.keys()
+    assert selected["1003"] == 0 and selected["1009"] == 12
+    assert "4 runs lacked an exact backend measurement with the requested MasterNodesUpdated value." in (
+        directory / "report.md").read_text()
+
+
 def test_cli_stops_pending_batches_after_terminal_429(invoke_cli, tmp_path):
     result, _ = invoke_cli("throttled")
     assert result["budget"]["exhausted"] == ["sippy_retry_wait_limit"]
     assert result["budget"]["sippy_disruption_attempts"] == 1
     assert result["sample_counts"]["fetch_failed"] == 12
+    assert result["sample_counts"]["missing_measurement_or_variant"] == 0
     assert any("HTTP 429" in error for error in result["errors"])
     calls = [json.loads(line) for line in (tmp_path / "http.jsonl").read_text().splitlines()]
     assert sum(path.endswith("/runs/disruption") for _, path, _ in calls) == 1

@@ -316,20 +316,24 @@ def fetch_runs_in_window(release, variants, since, page_size=PAGE_SIZE, max_runs
     return rows, truncated
 
 
+def variant_overrides(variants):
+    """Expand comma-separated alternatives into bounded sets of variant overrides."""
+    alternatives = {key: value.split(",") for key, value in variants.items() if "," in value}
+    count = math.prod(map(len, alternatives.values()))
+    if count > MAX_VARIANT_COMBOS:
+        raise SippyError("%d variant combinations exceeds limit of %d" % (count, MAX_VARIANT_COMBOS))
+    return [dict(zip(alternatives, values)) for values in itertools.product(*alternatives.values())]
+
+
 def collect_runs(release, variants, since, max_runs=None, progress=None):
     """Fetch every matching run in the window, across multi-value variant combos.
 
     Sippy matches one value per filter, so multi-value variants are queried
     separately, merged, deduped, and sorted newest-first.
     """
-    multi_keys = [(key, value.split(",")) for key, value in variants.items() if "," in value]
-    if not multi_keys:
+    combos = variant_overrides(variants)
+    if combos == [{}]:
         return fetch_runs_in_window(release, variants, since, max_runs=max_runs, progress=progress)
-
-    keys = [key for key, _values in multi_keys]
-    combos = [dict(zip(keys, combo)) for combo in itertools.product(*[v for _k, v in multi_keys])]
-    if len(combos) > MAX_VARIANT_COMBOS:
-        raise SippyError("%d variant combinations exceeds limit of %d" % (len(combos), MAX_VARIANT_COMBOS))
 
     seen = set()
     rows = []
