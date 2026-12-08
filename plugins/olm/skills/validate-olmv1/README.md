@@ -14,7 +14,9 @@ report. It covers:
 - Version resolution, immutability and deprecated fields
 - Upgrade constraint policies (`CatalogProvided`, `SelfCertified`), downgrade rejection and
   `crdUpgradeSafety` enforcement
-- Manual OLMv0 → OLMv1 migration, including adoption collisions with OLMv0 leftovers
+- Manual OLMv0 → OLMv1 migration, including adoption collisions with OLMv0 leftovers, plus
+  the same migration through the [olm-0to1](https://github.com/operator-framework/olm-0to1)
+  CLI (built from HEAD of `main`)
 
 Operator names, namespaces, CRDs and deployments are discovered at run time. Operator-specific
 operand checks are added through an optional profile.
@@ -22,6 +24,8 @@ operand checks are added through an optional profile.
 ## Prerequisites
 
 - `oc`, `jq`, `curl`
+- `git` and a recent Go toolchain for the olm-0to1 migration CLI checks (optional; without
+  them those checks are `BLOCKED`)
 - Cluster-admin access to a throwaway cluster with OLMv1 enabled (`ClusterExtension` API)
 - The operator must not already be installed (run `--phase cleanup` first if needed)
 
@@ -44,7 +48,7 @@ Add operand-level checks with `--profile <dir>`; see `profile-example/` and
 ## Output
 
 Results are written to `./olmv1-evidence/<timestamp>/` (`report.md`, `results.tsv`, `run.log`,
-catalog snapshots and operand backups).
+catalog snapshots, operand backups, per-check failure diagnostics and olm-0to1 CLI outputs).
 
 ## Documentation
 

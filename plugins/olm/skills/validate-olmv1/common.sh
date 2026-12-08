@@ -45,16 +45,53 @@ record() { # id result note...
 # ---------- versions ----------
 minor_of() { local v=${1#v}; cut -d. -f1,2 <<<"$v"; }
 
-# Ascending semver comparison, tolerant of a leading "v".
-version_ge() { [[ $(printf '%s\n%s\n' "${1#v}" "${2#v}" | sort -V | tail -1) == "${1#v}" ]]; }
-version_lt() { [[ $1 != "$2" ]] && version_ge "$2" "$1"; }
+# Ascending SemVer comparison, tolerant of a leading "v". Unlike `sort -V`, a
+# prerelease (1.2.0-rc.1) sorts before its release (1.2.0).
+_semver_cmp() { # a b -> -1 | 0 | 1
+    awk -v A="${1#v}" -v B="${2#v}" '
+        function core(s,  n, p) { n = split(s, p, "-"); return p[1] }
+        function pre(s,  n, p, r, i) {
+            n = split(s, p, "-"); r = ""
+            for (i = 2; i <= n; i++) r = r (i > 2 ? "-" : "") p[i]
+            return r
+        }
+        function cmpcore(x, y,  a, b, n, m, i, d) {
+            n = split(x, a, "."); m = split(y, b, ".")
+            for (i = 1; i <= n || i <= m; i++) {
+                d = (a[i] == "" ? 0 : a[i] + 0) - (b[i] == "" ? 0 : b[i] + 0)
+                if (d < 0) return -1
+                if (d > 0) return 1
+            }
+            return 0
+        }
+        BEGIN {
+            c = cmpcore(core(A), core(B))
+            if (c != 0) { print c; exit }
+            pa = pre(A); pb = pre(B)
+            if (pa == pb) print 0
+            else if (pa == "") print 1       # release sorts after any prerelease
+            else if (pb == "") print -1       # prerelease sorts before its release
+            else print (pa < pb ? -1 : (pa > pb ? 1 : 0))
+        }'
+}
+version_ge() { [[ $(_semver_cmp "$1" "$2") -ge 0 ]]; }
+version_lt() { [[ $1 != "$2" ]] && ! version_ge "$1" "$2"; }
 version_gt() { [[ $1 != "$2" ]] && version_ge "$1" "$2"; }
 
 catalog_versions() {
     [[ -s ${EVIDENCE_DIR:-}/catalog/versions.txt ]] && cat "${EVIDENCE_DIR}/catalog/versions.txt"
 }
 
-highest_version() { catalog_versions | sort -V | tail -1; }
+# Highest catalog version (SemVer order: a final release beats its prereleases).
+highest_version() {
+    local v out=""
+    while read -r v; do
+        [[ -z $v ]] && continue
+        [[ -n $out ]] && ! version_gt "$v" "$out" && continue
+        out=$v
+    done < <(catalog_versions)
+    [[ -n $out ]] && printf '%s\n' "$out"
+}
 
 # Highest catalog version strictly below $1 whose major.minor differs.
 previous_minor_version() {
@@ -63,8 +100,10 @@ previous_minor_version() {
     while read -r v; do
         [[ -z $v ]] && continue
         [[ $(minor_of "$v") == "$tminor" ]] && continue
-        version_lt "$v" "$target" && out=$v
-    done < <(catalog_versions | sort -V)
+        version_lt "$v" "$target" || continue
+        [[ -z $out ]] || version_gt "$v" "$out" || continue
+        out=$v
+    done < <(catalog_versions)
     [[ -n $out ]] && printf '%s\n' "$out"
 }
 
@@ -74,17 +113,54 @@ in_graph_between() {
     [[ -n $from && -n $to ]] || return 0
     while read -r v; do
         [[ -z $v ]] && continue
-        if version_gt "$v" "$from" && version_lt "$v" "$to"; then out=$v; fi
-    done < <(catalog_versions | sort -V)
+        if ! version_gt "$v" "$from" || ! version_lt "$v" "$to"; then continue; fi
+        [[ -z $out ]] || version_gt "$v" "$out" || continue
+        out=$v
+    done < <(catalog_versions)
     [[ -n $out ]] && printf '%s\n' "$out"
+}
+
+# ---------- catalog bundle metadata ----------
+# Map of bundle name -> version, written by the catalog phase. Bundle names
+# (which OLMv0 uses as CSV names) do not always follow "<pkg>.v<version>".
+bundle_name_for_version() { # version -> bundle name (empty when unknown)
+    local f="${EVIDENCE_DIR:-}/catalog/bundle-versions.tsv"
+    [[ -s $f ]] || return 0
+    awk -F'\t' -v v="$1" '$2==v{print $1; exit}' "$f"
+}
+
+version_for_bundle() { # bundle name -> version (empty when unknown)
+    local f="${EVIDENCE_DIR:-}/catalog/bundle-versions.tsv"
+    [[ -s $f ]] || return 0
+    awk -F'\t' -v n="$1" '$1==n{print $2; exit}' "$f"
+}
+
+# Versions of a channel's entries. Standard olm.channel entries carry a
+# bundle *name*, not a version; resolve them through the bundle-version map.
+channel_entry_versions() { # channel
+    local f="${EVIDENCE_DIR:-}/catalog/channels.jsonl" m="${EVIDENCE_DIR:-}/catalog/bundle-versions.tsv"
+    [[ -s $f ]] || return 0
+    if [[ -s $m ]]; then
+        jq -r --arg c "$1" --rawfile map "$m" '
+          ($map | split("\n") | map(select(index("\t") != null) | split("\t")) | map({(.[0]): .[1]}) | add // {}) as $mv
+          | select(.name == $c) | .entries[]? | $mv[.name] // empty' "$f" 2>/dev/null
+    else
+        jq -r --arg c "$1" 'select(.name == $c) | .entries[]?.version // empty' "$f" 2>/dev/null
+    fi
 }
 
 # Name of the catalog channel that lists version $1 (channels.jsonl from the
 # catalog phase).
 channel_for_version() {
-    local f="${EVIDENCE_DIR:-}/catalog/channels.jsonl"
+    local f="${EVIDENCE_DIR:-}/catalog/channels.jsonl" ch v
     [[ -s $f ]] || return 0
-    jq -r --arg v "$1" 'select(any(.entries[]?; .version==$v))|.name' "$f" 2>/dev/null | head -1
+    while read -r ch; do
+        [[ -z $ch ]] && continue
+        while read -r v; do
+            [[ $v == "$1" ]] && { printf '%s\n' "$ch"; return 0; }
+        done < <(channel_entry_versions "$ch")
+    done < <(jq -r '.name' "$f" 2>/dev/null)
+    return 0
 }
 
 # Highest version in FROM's channel strictly between FROM and TO (an upgrade
@@ -95,8 +171,10 @@ channel_step_version() { # from to
     [[ -n $ch ]] || return 0
     while read -r v; do
         [[ -z $v ]] && continue
-        if version_gt "$v" "$from" && version_lt "$v" "$to"; then out=$v; fi
-    done < <(jq -r --arg c "$ch" 'select(.name==$c)|.entries[]?.version' "${EVIDENCE_DIR}/catalog/channels.jsonl" 2>/dev/null | sort -V)
+        if ! version_gt "$v" "$from" || ! version_lt "$v" "$to"; then continue; fi
+        [[ -z $out ]] || version_gt "$v" "$out" || continue
+        out=$v
+    done < <(channel_entry_versions "$ch")
     [[ -n $out ]] && printf '%s\n' "$out"
 }
 
@@ -134,12 +212,25 @@ ce_wait_retrying() {
 ce_progressing_msg() { ce_cond "$1" Progressing | cut -d'|' -f3; }
 
 # ---------- discovery from the installed extension ----------
+# objectDetails rows from the ClusterObjectSets that belong to ClusterExtension
+# $1, as "resource<TAB>namespace<TAB>name". Scoping to the tested extension
+# keeps a preinstalled dependency operator's objects out of discovery.
+cos_object_rows() { # ce-name
+    oc get clusterobjectset -o json 2>/dev/null \
+        | jq -r --arg name "$1" '
+            .items[]?
+            | select(
+                (.metadata.labels["olm.operatorframework.io/owner-kind"]=="ClusterExtension"
+                 and .metadata.labels["olm.operatorframework.io/owner-name"]==$name)
+                or any(.metadata.ownerReferences[]?; .kind=="ClusterObjectDeployment" and .name==$name))
+            | .status.observedPhases[]?.objectDetails[]?
+            | [.resource, (.namespace // ""), .name] | @tsv' 2>/dev/null
+}
+
 # Namespaced objects known to the ClusterExtension, as "ns/name".
 operator_deployments() {
     local found=""
-    found=$(oc get clusterobjectset -o json 2>/dev/null \
-        | jq -r '.items[]?.status.observedPhases[]?.objectDetails[]?|select(.resource=="deployments" or .resource=="deployment")|"\(.namespace)/\(.name)"' 2>/dev/null \
-        | sort -u)
+    found=$(cos_object_rows "$CE_NAME" | awk -F'\t' '$1 ~ /^deployments?$/ && $3!=""{print $2"/"$3}' | sort -u)
     if [[ -z $found && -n ${NS:-} ]]; then
         # OLMv0 fallback: deployments owned by a CSV for this package.
         found=$(oc get deploy -n "$NS" -o json 2>/dev/null \
@@ -185,16 +276,16 @@ install_namespace() { # [ce-name]
     [[ -n $ns ]] && { printf '%s\n' "$ns"; return 0; }
     ns=$(oc get ns -l "olm.operatorframework.io/owner-name=${name}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
     [[ -n $ns ]] && { printf '%s\n' "$ns"; return 0; }
-    oc get clusterobjectset -o json 2>/dev/null \
-        | jq -r '[.items[]?.status.observedPhases[]?.objectDetails[]?|select(.namespace!=null and .namespace!="")|.namespace]|group_by(.)|sort_by(-length)|.[0][0]//empty' 2>/dev/null
+    # Most common namespace among the extension's own objects.
+    cos_object_rows "$name" | awk -F'\t' '$2!=""{print $2}' | sort | uniq -c | sort -rn | awk 'NR==1{print $2}'
 }
 
-# CRDs the operator owns, cached in the evidence dir.
+# CRDs the operator owns, cached in the evidence dir. Only the tested
+# extension's ClusterObjectSets are read, so CRDs of a preinstalled dependency
+# operator are never mistaken for (and deleted as) this package's.
 capture_owned_crds() {
     local out="${EVIDENCE_DIR}/owned-crds.txt"
-    oc get clusterobjectset -o json 2>/dev/null \
-        | jq -r '.items[]?.status.observedPhases[]?.objectDetails[]?|select(.resource=="customresourcedefinitions" or .resource=="customresourcedefinition")|.name' \
-        | sort -u >"$out"
+    cos_object_rows "$CE_NAME" | awk -F'\t' '$1 ~ /^customresourcedefinitions?$/{print $3}' | sort -u >"$out"
     if [[ ! -s $out ]]; then
         # OLMv0 fallback: CRDs declared owned by a CSV for this package.
         oc get csv -A -o json 2>/dev/null \
@@ -285,27 +376,52 @@ release_orphaned_finalizers() {
     strip_operand_finalizers
 }
 
+# Back up every operand CR of every owned CRD. Fails when any CRD cannot be
+# read or written, so callers can refuse destructive steps that would delete
+# objects without a recoverable backup.
 backup_operand_crs() { # dir
-    local dir=$1 crd
-    mkdir -p "$dir"
+    local dir=$1 crd tmp rc=0
+    mkdir -p "$dir" || return 1
     while read -r crd; do
         [[ -z $crd ]] && continue
-        oc get "$crd" -A -o json 2>/dev/null \
-            | jq '[.items[]|{apiVersion,kind,metadata:{name:.metadata.name,namespace:.metadata.namespace,labels:(.metadata.labels//{}),annotations:(.metadata.annotations//{})},spec}]' \
-            >"${dir}/${crd}.json" 2>/dev/null || true
+        tmp="${dir}/.${crd}.tmp"
+        # Keep the whole object: required configuration may live outside spec.
+        # Strip only server-managed fields that must not be replayed.
+        if ! oc get "$crd" -A -o json 2>/dev/null \
+            | jq '[.items[]|del(.status,.metadata.uid,.metadata.resourceVersion,.metadata.generation,.metadata.creationTimestamp,.metadata.deletionTimestamp,.metadata.managedFields,.metadata.ownerReferences,.metadata.finalizers)]' \
+            >"$tmp" 2>/dev/null; then
+            warn "could not back up ${crd} CRs"
+            rm -f "$tmp"
+            rc=1
+            continue
+        fi
+        mv "$tmp" "${dir}/${crd}.json"
         log "backed up $(jq 'length' "${dir}/${crd}.json" 2>/dev/null) ${crd} object(s)"
     done < <(owned_crds)
+    return $rc
 }
 
+# Restore operand CRs from a backup. Fails (and says which object) when an
+# object cannot be reapplied or is not present afterwards.
 restore_operand_crs() { # dir
-    local dir=$1 f obj
+    local dir=$1 f obj kind name ns rc=0
     for f in "$dir"/*.json; do
         [[ -f $f ]] || continue
         while IFS= read -r obj; do
             [[ -z $obj ]] && continue
-            printf '%s\n' "$obj" | oc apply -f - >&2 || warn "could not restore ${obj}"
+            if ! printf '%s\n' "$obj" | oc apply -f - >&2; then
+                warn "could not restore ${obj}"
+                rc=1
+                continue
+            fi
+            kind=$(jq -r '.kind' <<<"$obj"); name=$(jq -r '.metadata.name' <<<"$obj"); ns=$(jq -r '.metadata.namespace // ""' <<<"$obj")
+            if ! oc get "$kind" "$name" ${ns:+-n "$ns"} >/dev/null 2>&1; then
+                warn "restored ${kind} ${ns}/${name} is not present"
+                rc=1
+            fi
         done < <(jq -c '.[]' "$f" 2>/dev/null)
     done
+    return $rc
 }
 
 # ---------- operator profile hooks ----------
@@ -344,14 +460,22 @@ safe_uninstall() { # [ce-name]
     oc delete clusterextension "$name" --ignore-not-found --wait --timeout=300s >&2
 }
 
-# Remove what OLM does not own: orphaned finalizers and CRDs the operator
-# created at run time (present now, absent from the baseline snapshot).
+# Remove what OLM does not own: orphaned finalizers and owned CRDs left over
+# from this run. CRDs that appeared since the baseline snapshot but are not
+# owned by the tested operator are only reported, never deleted: another
+# controller may have created them.
 purge_leftovers() { # [keep-ns]
     release_orphaned_finalizers
-    local c
+    local c name owned
+    owned=$(owned_crds)
     while read -r c; do
         [[ -z $c ]] && continue
-        oc delete "$c" --ignore-not-found --wait --timeout=120s >&2 || true
+        name=${c##*/}
+        if grep -qx "$name" <<<"$owned"; then
+            oc delete "$c" --ignore-not-found --wait --timeout=120s >&2 || true
+        else
+            warn "CRD ${name} appeared since the baseline but is not owned by ${PKG} - not deleting it"
+        fi
     done < <(diff_crds)
     [[ ${1:-} == keep-ns ]] || oc delete ns "$NS" --ignore-not-found --wait --timeout=300s >&2 || true
     if [[ -n ${EVIDENCE_DIR:-} ]]; then
@@ -359,7 +483,61 @@ purge_leftovers() { # [keep-ns]
     fi
 }
 
+# ---------- failure diagnostics ----------
+# Snapshot the state needed to diagnose a failed check, before uninstall or
+# namespace cleanup removes it: extension and ClusterObjectSet YAML, events
+# and operator pod logs from the install namespace.
+capture_failure_diagnostics() { # label
+    local label=$1 d ns pod
+    d="${EVIDENCE_DIR}/diagnostics/${label}"
+    mkdir -p "${d}/pod-logs"
+    oc get clusterextension "$CE_NAME" -o yaml >"${d}/clusterextension.yaml" 2>&1 || true
+    oc get clusterobjectset -o yaml >"${d}/clusterobjectset.yaml" 2>&1 || true
+    oc get events -n "$NS" --sort-by=.lastTimestamp >"${d}/events.txt" 2>&1 || true
+    ns=$(install_namespace "$CE_NAME" 2>/dev/null)
+    [[ -n $ns ]] || ns=$NS
+    while read -r pod; do
+        [[ -z $pod ]] && continue
+        oc logs "$pod" -n "$ns" --tail=200 >"${d}/pod-logs/${pod#pod/}.log" 2>&1 || true
+    done < <(oc get pods -n "$ns" -o name 2>/dev/null)
+    log "failure diagnostics saved to ${d}"
+}
+
 # ---------- OLMv0 ----------
+# Install the package through OLMv0 (OperatorGroup + Subscription) into $NS
+# and wait for the CSV providing $VERSION. Prints the CSV name. The
+# startingCSV is the catalog bundle name for $VERSION, because CSV names do
+# not always follow the "<package>.v<version>" convention.
+install_olmv0() {
+    local starting_csv
+    starting_csv=$(bundle_name_for_version "$VERSION")
+    [[ -n $starting_csv ]] || starting_csv="${PKG}.v${VERSION}"
+    log "OLMv0 install: subscription ${PKG} channel=${CHANNEL} startingCSV=${starting_csv}"
+    oc create ns "$NS" --dry-run=client -o yaml | oc apply -f - >&2
+    cat <<EOF | oc apply -f - >&2
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: ${NS}
+  namespace: ${NS}
+spec: {}
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: ${PKG}
+  namespace: ${NS}
+spec:
+  channel: ${CHANNEL}
+  name: ${PKG}
+  source: ${SOURCE}
+  sourceNamespace: ${SOURCE_NS}
+  installPlanApproval: Automatic
+  startingCSV: ${starting_csv}
+EOF
+    wait_csv_succeeded 600
+}
+
 # Wait for the CSV that provides $VERSION, print its name.
 wait_csv_succeeded() { # [timeout-seconds]
     local timeout=${1:-600} csv

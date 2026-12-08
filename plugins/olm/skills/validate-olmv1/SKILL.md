@@ -41,6 +41,10 @@ Do **not** use it for day-2 operator management on a shared cluster (`/olm:insta
   `--phase cleanup` first.
 - For `--phase migration`: an operator that is also published for OLMv0 in the configured
   `CatalogSource`.
+- For the migration CLI checks (023-026): `git` and a recent Go toolchain. The skill builds
+  `migrate-operators-v0-to-v1` from HEAD of
+  [operator-framework/olm-0to1](https://github.com/operator-framework/olm-0to1); without them
+  those checks are recorded as `BLOCKED`.
 - A disposable cluster. Cluster-bot style clusters expire; phases are independent, so just
   rerun the phase that was cut off.
 
@@ -58,7 +62,7 @@ $SK/validate-olmv1.sh --package <package-name> -y               # everything, ~4
 $SK/validate-olmv1.sh --package <pkg> --phase install -y        # 001-010
 $SK/validate-olmv1.sh --package <pkg> --phase upgrade -y        # 014-020
 $SK/validate-olmv1.sh --package <pkg> --phase migration -y      # 021-028
-$SK/validate-olmv1.sh --package <pkg> --phase console           # prints URLs for 011-013 (manual)
+$SK/validate-olmv1.sh --package <pkg> --phase console           # installs, prints URLs for 011-013, uninstalls after you confirm
 $SK/validate-olmv1.sh --package <pkg> --phase cleanup -y        # return the cluster to a clean state
 ```
 
@@ -134,10 +138,10 @@ or notes that no `verify.sh` was available.
 | 017 | `crdUpgradeSafety: Strict` with a compatible CRD change | does not block (INCONCLUSIVE without a breaking bundle) |
 | 018 | Upgrade with `crdUpgradeSafety: None` | succeeds |
 | 019 | Downgrade under `CatalogProvided` | rejected on `Progressing` |
-| 020 | Post-upgrade health | operator deployments ready, profile `verify.sh` passes |
-| 021 | Manual OLMv0 → OLMv1 migration | direct `ClusterExtension` creation collides with OLMv0 leftovers; deleting reported collisions converges to `Installed`, operand CRs restored |
-| 022 | Post-migration operand | profile `verify.sh` passes, CRs present |
-| 023-026 | `oc adm migrate-operators-v0-to-v1` | `BLOCKED` until the command ships, then `TODO` |
+| 020 | Post-upgrade health | operator deployments ready; profile `verify.sh` passes when supplied (otherwise operand verification is reported as unavailable) |
+| 021 | Manual OLMv0 → OLMv1 migration | direct `ClusterExtension` creation collides with OLMv0 leftovers; deleting reported collisions converges to `Installed`, operand CRs restored from a verified backup |
+| 022 | Post-migration operand | operand CRs restored and verified present, profile `verify.sh` passes when supplied |
+| 023-026 | olm-0to1 `migrate-operators-v0-to-v1` (built from HEAD of `main`): `check`, `convert --dry-run`, `convert`, post-convert health | `check` reports ready; dry-run and convert succeed; `ClusterExtension` `Installed`, operator ready, operand CRs preserved. `BLOCKED` when the CLI cannot be built |
 | 027 | AllNamespaces install | no `OperatorGroup`, no `olm.targetNamespaces` |
 | 028 | `ClusterExtension.spec.namespace` | matches the OLMv0 namespace |
 
@@ -150,9 +154,10 @@ or notes that no `verify.sh` was available.
   be exercised (for example `Strict` with a compatible CRD) or reality differed from the
   assumption and was recorded.
 - **`SKIPPED`/`MANUAL`** rows need a human or a profile hook.
-- When a check fails, collect `oc get clusterextension <name> -o yaml`,
-  `oc get clusterobjectset`, and the operator logs from `NS` before cleanup. The evidence
-  directory already keeps `run.log` and `results.tsv`.
+- When a check fails, read the diagnostics the script saves automatically before teardown
+  (failed extension and `ClusterObjectSet` YAML, events, operator pod logs from the install
+  namespace) under `<evidence-dir>/diagnostics/`. The evidence directory also keeps `run.log`
+  and `results.tsv`; gather anything additional before cleanup.
 
 ## Outputs
 
@@ -162,17 +167,28 @@ or notes that no `verify.sh` was available.
 - `results.tsv` — machine-readable rows (`id`, `result`, `notes`)
 - `run.log` — full transcript
 - `cluster.tsv` — cluster version and feature set
-- `catalog/versions.txt`, `catalog/channels.jsonl` — discovered package graph
+- `catalog/versions.txt`, `catalog/channels.jsonl`, `catalog/bundle-versions.tsv` — discovered
+  package graph and bundle-name ↔ version map
 - `owned-crds.txt`, `crd-baseline.txt` — operator CRDs and the pre-run CRD snapshot
 - `migration-backup/`, `hazard-backup/` — operand CR backups taken before destructive steps
 - `migration-collisions.txt` — objects OLMv1 refused to adopt, when applicable
+- `diagnostics/` — per-check failure snapshots (extension/ClusterObjectSet YAML, events,
+  operator pod logs) taken before teardown
+- `olm-0to1/`, `olm-0to1-commit.txt`, `olm-0to1-*.txt` — migration CLI source (HEAD of
+  `main`), build commit and command outputs
 
-Reuse `--evidence-dir` for `--phase cleanup` so the baseline snapshot is available and
-runtime-created CRDs can be removed.
+Reuse `--evidence-dir` for `--phase cleanup` so the owned CRDs recorded during the run can be
+removed. CRDs that appeared during the run but cannot be attributed to the operator are only
+reported, never deleted.
 
 ## Known limitations
 
-- Console checks (011-013) are manual by design.
+- Console checks (011-013) are manual by design. `--phase console` installs the operator
+  first and uninstalls it after you confirm (interactive); run non-interactively or with `-y`
+  it leaves the operator installed for later inspection — clean up with `--phase cleanup`.
+- The olm-0to1 migration CLI is built from HEAD of `main` and is itself evolving; a failure
+  in 023-026 may reflect the tool rather than the operator. The manual migration path
+  (021/022) runs independently of it.
 - The `Strict` negative case (017) needs a bundle with a breaking CRD change; published
   bundles usually only add fields.
 - Migration is exercised for the namespace the script installed OLMv0 into. Custom OLMv0

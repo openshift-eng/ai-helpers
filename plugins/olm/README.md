@@ -414,8 +414,10 @@ package and interpret the results.
 - Installs, reinstalls and uninstalls a `ClusterExtension`, checking the safe uninstall order
 - Tests namespace rules, version resolution and immutable/deprecated fields
 - Exercises upgrade constraint policies, downgrade rejection and CRD upgrade safety
-- Runs a manual OLMv0 -> OLMv1 migration, including adoption collisions
-- Writes `report.md`, `results.tsv` and `run.log` to an evidence directory
+- Runs an OLMv0 -> OLMv1 migration through the olm-0to1 CLI (built from HEAD of
+  operator-framework/olm-0to1) and via the manual path, including adoption collisions
+- Writes `report.md`, `results.tsv`, `run.log` and per-check failure diagnostics to an
+  evidence directory
 - Adds operator-specific operand checks through an optional profile
 
 **Arguments:**
