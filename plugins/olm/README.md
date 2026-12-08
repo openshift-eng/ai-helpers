@@ -13,6 +13,7 @@ This plugin provides comprehensive OLM capabilities:
 - **Troubleshooting**: Diagnose and fix common OLM issues automatically
 - **Catalog Management**: Add, remove, and manage custom catalog sources; build and publish catalog indexes
 - **Advanced Debugging**: Troubleshoot OLM issues by correlating must-gather logs with source code and known bugs in Jira
+- **OLMv1 Validation**: Validate any operator package end to end against OLMv1 (install, upgrade, migration, uninstall)
 - **Safety Features**: Orphaned resource cleanup, stuck namespace detection, and confirmation prompts
 - **Context-Aware**: Automatic channel discovery, namespace auto-detection, and smart recommendations
 
@@ -389,6 +390,45 @@ The command creates a working directory at `.work/olm-debug/<timestamp>/` contai
 - `repos/`: Cloned repository directories
 
 See [commands/debug.md](commands/debug.md) for full documentation.
+
+---
+
+### Validation Commands
+
+#### `/olm:validate-olmv1` - Validate OLMv1 Lifecycle Support
+
+Run a destructive end-to-end OLMv1 (`ClusterExtension`) lifecycle validation for any operator
+package and interpret the results.
+
+**Usage:**
+```bash
+/olm:validate-olmv1 my-operator                                  # full run
+/olm:validate-olmv1 my-operator --phase install -y              # install/uninstall checks
+/olm:validate-olmv1 my-operator --phase upgrade --from-version 1.3.1
+/olm:validate-olmv1 my-operator --phase migration               # OLMv0 -> OLMv1
+/olm:validate-olmv1 my-operator --phase cleanup                 # return cluster to clean state
+```
+
+**What it does:**
+- Discovers the package version graph, channels, install namespace, owned CRDs and deployments
+- Installs, reinstalls and uninstalls a `ClusterExtension`, checking the safe uninstall order
+- Tests namespace rules, version resolution and immutable/deprecated fields
+- Exercises upgrade constraint policies, downgrade rejection and CRD upgrade safety
+- Runs a manual OLMv0 -> OLMv1 migration, including adoption collisions
+- Writes `report.md`, `results.tsv` and `run.log` to an evidence directory
+- Adds operator-specific operand checks through an optional profile
+
+**Arguments:**
+- `package-name` (required): operator package name
+- `--phase <phase>`: `preflight`, `catalog`, `install`, `console`, `upgrade`, `migration`, `cleanup` or `all`
+- `--namespace <ns>`: install namespace (defaults to the package name)
+- `--profile <dir>`: operator profile with `operand.yaml`, `verify.sh`, `cleanup.sh`
+- `--catalog <name>`: `ClusterCatalog` to read (default `openshift-redhat-operators`)
+
+See [commands/validate-olmv1.md](commands/validate-olmv1.md) and
+[skills/validate-olmv1/SKILL.md](skills/validate-olmv1/SKILL.md) for full documentation.
+
+**Warning:** This command is destructive. Use a disposable cluster.
 
 ---
 
