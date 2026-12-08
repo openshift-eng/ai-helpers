@@ -75,6 +75,9 @@ flag when present.
   combinations and applies the run limit to the merged, deduplicated census.
   Only exact backend rows and exact `MasterNodesUpdated` values can score a run.
   The runner applies no OS filter, including when the caller supplies extra fields.
+  When Sippy serializes an unavailable dimension as an empty string, the runner
+  preserves it in the result, skips the census, and reports unresolved with the
+  affected fields. Blank dimensions would otherwise make an exact cohort uncertain.
 
 Existing callers can still pass PascalCase V5 fields such as `Release`,
 `BackendName`, `ReportDate`, `JobRuns` and `MasterNodesUpdated`,

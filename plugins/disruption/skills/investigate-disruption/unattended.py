@@ -190,6 +190,12 @@ def collect_runs(episode, combinations, onset, budget, errors, now):
     start, end = onset
     radius = handoff.CENSUS_RADIUS
     ranges = ((start - radius, start), (start, end), (end, min(end + radius, now)))
+    census = (ranges[0][0], max(end, ranges[-1][1]))
+    empty_dimensions = [field for field in handoff.SERIES_DIMENSIONS if episode[field] == ""]
+    if empty_dimensions:
+        errors.append("Sippy run census: empty scan dimensions prevent exact matching (%s)" %
+                      ", ".join(empty_dimensions))
+        return [], census
     # Unused capacity can flow to the next region. With two slots, keep the
     # before and after observations; with one slot, prefer the after region.
     seats = ((budget.max_runs + 1) // 3, budget.max_runs // 3)
@@ -228,7 +234,7 @@ def collect_runs(episode, combinations, onset, budget, errors, now):
             detail = " (Prow IDs, up to %d: %s)" % (MAX_SKIPPED_IDS, ", ".join(skipped_ids)) if skipped_ids else ""
             errors.append("Sippy run census: skipped %d malformed or out-of-window run record(s)%s" %
                           (skipped, detail))
-    return list(rows.values()), (ranges[0][0], max(end, ranges[-1][1]))
+    return list(rows.values()), census
 
 
 def measure_runs(episode, rows, budget, errors, stages):

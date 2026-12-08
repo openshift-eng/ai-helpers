@@ -12,6 +12,7 @@ VARIANTS = {
     "Network": "Network", "IPMode": "NetworkStack", "UpgradeType": "Upgrade",
     "FeatureSet": "FeatureSet",
 }
+SERIES_DIMENSIONS = (*VARIANTS, "MasterNodesUpdated")
 PERCENTILES = ("P50", "P75", "P95")
 CENSUS_RADIUS = timedelta(days=7)
 DISPLAY_PADDING = timedelta(days=14)
@@ -161,6 +162,9 @@ def load_episode(raw):
         if key in ("Relevance", "JobRuns"):
             if type(value) is not int or value < 0 or (key == "Relevance" and value > 10):
                 raise ValueError("%s must be an integer in the V5 range" % key)
+            episode[key] = value
+        elif series and key in SERIES_DIMENSIONS and value == "":
+            # Sippy serializes nullable SeriesKey dimensions as empty strings.
             episode[key] = value
         else:
             episode[key] = text(value, SERIES_FIELDS[key] if series else key)

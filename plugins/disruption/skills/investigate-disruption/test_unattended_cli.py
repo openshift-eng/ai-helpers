@@ -310,6 +310,22 @@ def test_documented_cli_accepts_serialized_sippy_series(invoke_cli, episode, sca
     assert int(query["to"][0]) > end_ms
 
 
+def test_cli_preserves_empty_series_dimensions_without_broadening_census(invoke_cli, episode, scan_series, tmp_path):
+    scan_series.update(ip_mode="", feature_set="", master_nodes_updated="")
+    episode.clear()
+    episode.update(scan_series)
+
+    result, _ = invoke_cli("empty-series-dimensions")
+
+    assert result["verdict"] == "unresolved"
+    assert result["episode"]["IPMode"] == result["episode"]["FeatureSet"] == ""
+    assert result["episode"]["MasterNodesUpdated"] == ""
+    assert result["sample_counts"]["scanned"] == result["budget"]["sippy_disruption_attempts"] == 0
+    assert "Sippy run census: empty scan dimensions prevent exact matching (IPMode, FeatureSet, MasterNodesUpdated)" in (
+        result["errors"])
+    assert not (tmp_path / "http.jsonl").exists() and not (tmp_path / "gcloud.jsonl").exists()
+
+
 def offline_finalizer(tmp_path):
     """Invoke the real finalizer with transport and subprocess creation forbidden."""
     startup = tmp_path / "finalize-startup"
