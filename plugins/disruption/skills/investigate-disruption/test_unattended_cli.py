@@ -432,6 +432,26 @@ def test_cli_finalization_rejects_invalid_matches_and_state_without_mutation(inv
         outputs[index].write_bytes(original[index])
 
 
+def test_unattended_cli_analyzes_timelines_with_null_ends(invoke_cli, tmp_path):
+    fixture = CLI.parents[2] / "tests" / "fixtures" / "timeline-null-ends.json"
+    path = tmp_path / "data.json"
+    data = json.loads(path.read_text())
+    timeline = json.loads(fixture.read_text())
+    for event in timeline["items"]:
+        if event["source"] == "Disruption":
+            event["locator"]["keys"]["backend-disruption-name"] = BACKEND
+    data["timelines"]["after"] = timeline
+    path.write_text(json.dumps(data))
+
+    result, output = invoke_cli("null-end-timelines")
+
+    counts = result["sample_counts"]["after"]
+    assert counts["analyzed"] == counts["selected"] > 0
+    for run in result["cohorts"]["after"]:
+        parsed = json.loads((output / "runs" / run["prow_id"] / "parsed.json").read_text())
+        assert parsed["summary"]["disruption_count"] == 1
+
+
 def test_cli_rejects_unrepresentable_series_lookback(invoke_cli, episode, scan_series, tmp_path):
     scan_series["matched_rules"][1]["lookback_days"] = 10**12
     episode.clear()

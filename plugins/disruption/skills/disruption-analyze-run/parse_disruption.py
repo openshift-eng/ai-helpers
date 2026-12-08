@@ -403,10 +403,9 @@ def parse_revision_message(message):
 def extract_revision_rollouts(items):
     """Extract static-pod revision rollouts from OperatorState intervals.
 
-    Consecutive intervals for the same operator and target revision that
-    touch or overlap are merged into one rollout. Returns rollouts sorted by
-    start, each with operator, from_revision, to_revision, from, to,
-    duration_seconds and message.
+    Consecutive bounded intervals for the same operator and target revision
+    that touch or overlap are merged into one rollout. Intervals with an
+    unknown end are kept separately with no duration.
     """
     raw = []
     seen = set()
@@ -438,7 +437,11 @@ def extract_revision_rollouts(items):
 
     raw.sort(key=lambda r: (r["operator"], r["from"]))
     merged = []
+    open_rollouts = []
     for r in raw:
+        if r["to"] is None:
+            open_rollouts.append(dict(r, duration_seconds=None))
+            continue
         prev = merged[-1] if merged else None
         if (prev and prev["operator"] == r["operator"]
                 and prev["to_revision"] == r["to_revision"]
@@ -451,6 +454,7 @@ def extract_revision_rollouts(items):
 
     for r in merged:
         r["duration_seconds"] = _seconds(r["from"], r["to"])
+    merged.extend(open_rollouts)
     merged.sort(key=lambda r: (r["from"], r["operator"]))
     return merged
 
@@ -473,7 +477,8 @@ def link_rollouts_to_episodes(rollouts, episode_data, slack_seconds=ROLLOUT_SLAC
     slack = timedelta(seconds=slack_seconds)
     for r in rollouts:
         r_from = parse_ts(r["from"]) - slack
-        r_to = parse_ts(r["to"]) + slack
+        # An unknown end contributes only the observed start to overlap.
+        r_to = parse_ts(r["to"] or r["from"]) + slack
         inside = [ep["index"] for ep in episodes
                   if parse_ts(ep["from"]) <= r_to and parse_ts(ep["to"]) >= r_from]
         r["episode_indices"] = inside
@@ -648,7 +653,7 @@ def _collect_context(items, sources, keep):
             continue
 
         item_from = parse_ts(item["from"])
-        item_to = parse_ts(item.get("to", item["from"]))
+        item_to = parse_ts(item["to"]) if item.get("to") is not None else item_from
         if not keep(item_from, item_to):
             continue
 
@@ -1240,9 +1245,10 @@ def format_text(data):
         for r in rollouts:
             eps = r.get("episode_indices") or []
             where = f"episodes {','.join(str(i) for i in eps)}" if eps else "no disruption episodes"
+            end = r["to"] or "end unknown"
             lines.append(
                 f"  {r['operator']} {r['from_revision']}->{r['to_revision']} | "
-                f"{r['from']}-{r['to']} ({_fmt_minutes(r['duration_seconds'])}) | {where}"
+                f"{r['from']}-{end} ({_fmt_minutes(r['duration_seconds'])}) | {where}"
             )
         lines.append("")
 

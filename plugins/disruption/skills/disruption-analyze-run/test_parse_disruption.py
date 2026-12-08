@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -26,6 +27,7 @@ from parse_disruption import (
     format_text,
     generate_summary,
     link_rollouts_to_episodes,
+    load_items,
     node_name,
     parse_revision_message,
     summarize_e2e_tests,
@@ -747,6 +749,40 @@ def test_run_context_counts_stress_in_a_clean_run():
     assert context["EtcdLog"] == {"count": 2, "per_node": {"master-0": 2}}
     assert context["OVSVswitchdLog"]["max_poll_interval_ms"] == 1200
     assert "E2ETest" not in context
+
+
+def test_parser_cli_preserves_null_end_events(tmp_path):
+    import subprocess
+
+    here = Path(__file__)
+    fixture = here.parents[2] / "tests" / "fixtures" / "timeline-null-ends.json"
+    loaded = load_items([fixture])
+    assert [event["to"] for event in loaded] == [None, "2026-05-09T01:01:00Z", None]
+    items = json.loads(fixture.read_text())["items"]
+    for start in ("2026-05-09T00:50:00Z", "2026-05-09T01:00:20Z"):
+        items.append({"source": "EtcdLog", "from": start, "to": None,
+                      "message": {"humanMessage": "Fixture log event."}})
+    message = "NodeInstallerProgressing: 3 nodes are at revision 1; 0 nodes have achieved new revision 2"
+    items.extend([
+        _operator_state("etcd", "2026-05-09T01:00:05Z", "2026-05-09T01:00:55Z", message),
+        _operator_state("etcd", "2026-05-09T01:00:30Z", None, message),
+        _operator_state("etcd", "2026-05-09T01:00:45Z", "2026-05-09T01:01:05Z", message),
+    ])
+    path = tmp_path / "timeline.json"
+    path.write_text(json.dumps({"items": items}))
+    result = subprocess.run([sys.executable, str(here.with_name("parse_disruption.py")),
+                             str(path), "--window", "0", "--format", "json"],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    assert data["summary"]["disruption_count"] == 1
+    assert data["run_context"]["EtcdLog"]["count"] == 2
+    assert data["concurrent_events"]["EtcdLog"]["count"] == 1
+    bounded_rollout, rollout = data["revision_rollouts"]
+    assert bounded_rollout["duration_seconds"] == 60
+    assert rollout["to"] is None and rollout["duration_seconds"] is None
+    assert rollout["episode_indices"]
+    assert "end unknown" in format_text(data)
 
 
 @pytest.mark.parametrize("other_backend", [None, "host-to-host-new-connections"])

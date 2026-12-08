@@ -497,6 +497,8 @@ def test_jira_timeout_preserves_historical_baseline(episode, sources, monkeypatc
 @pytest.mark.parametrize("bad_timeline", [
     None, {"items": {}}, [None],
     [{"from": "2026-05-10T00:00:00Z", "locator": {"keys": []}}],
+    [dict(item("EtcdLeadership", 1, 2, {}, "fixture event"), to=42)],
+    [dict(item("Disruption", 1, 2, {"backend-disruption-name": BACKEND}, "EOF"), to=None)],
     [item("Disruption", 1, 2, {"backend-disruption-name": BACKEND}, "EOF"),
      dict(item("CloudMetrics", 1, 2, {}, "fixture warning"), to=timestamp(2).removesuffix("Z"))],
 ])

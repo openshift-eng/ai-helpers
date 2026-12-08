@@ -29,8 +29,9 @@ def _validate_item(item):
         raise ValueError("expected an interval object")
     if not isinstance(item.get("from"), str):
         raise ValueError("expected a string from timestamp")
-    if (item.get("source") == "Disruption" and "to" not in item
-            or any(field in item and not isinstance(item[field], str) for field in ("to", "source", "level"))):
+    end = item.get("to")
+    if ((end is not None and not isinstance(end, str))
+            or any(field in item and not isinstance(item[field], str) for field in ("source", "level"))):
         raise ValueError("invalid interval timestamp, source, or level")
     locator, message = item.get("locator", {}), item.get("message", {})
     if not isinstance(locator, dict) or not isinstance(message, dict):
@@ -40,8 +41,11 @@ def _validate_item(item):
         raise ValueError("expected string locator values")
     if any(field in message and not isinstance(message[field], str) for field in ("humanMessage", "reason")):
         raise ValueError("expected message text")
+    if (end is None and item.get("source") == "Disruption" and item.get("level") in ("Error", "Warning")
+            and keys.get("backend-disruption-name")):
+        raise ValueError("expected a string end timestamp for measured disruption")
     try:
-        return {parse_ts(item[field]).tzinfo is not None for field in ("from", "to") if field in item}
+        return {parse_ts(timestamp).tzinfo is not None for timestamp in (item["from"], end) if timestamp is not None}
     except ValueError as error:
         raise ValueError("expected ISO interval timestamps") from error
 
