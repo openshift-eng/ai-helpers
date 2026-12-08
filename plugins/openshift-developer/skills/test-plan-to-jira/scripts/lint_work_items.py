@@ -80,7 +80,10 @@ GENERIC_SUMMARY_PATTERNS = [
     ),
     (
         "whole-plan",
-        re.compile(r"(?i)\btest(?:s|ing)?\s+(?:plan\s+)?for\s+[A-Z][A-Z0-9]+-\d+\b"),
+        re.compile(
+            rf"(?i)^\s*(?:(?:add|write|create|implement|complete|run|execute)\s+)?(?:the\s+)?"
+            rf"(?:(?:{CATEGORY_WORDS})\s+)?test(?:s|ing)?\s+(?:plan\s+)?for\s+[A-Z][A-Z0-9]+-\d+\s*$"
+        ),
         "summary names only the feature key, not a deliverable",
     ),
     (
@@ -136,6 +139,42 @@ def anchor_tokens(summary: str) -> list[str]:
     return anchors
 
 
+LIST_FIELDS = ("acceptance_criteria", "target_paths", "plan_refs")
+BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$")
+
+
+def _string_list(value: Any) -> list[str] | None:
+    """Return the non-empty stripped strings in a list field, or None if the type is wrong.
+
+    A missing field (None) counts as an empty list; any non-list value, or a list
+    holding non-strings, is invalid.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        return None
+    return [v.strip() for v in value if v.strip()]
+
+
+def description_criteria(description: str) -> list[str]:
+    """Return the bullet lines under the description's 'Acceptance criteria' heading."""
+    bullets: list[str] = []
+    in_section = False
+    for line in description.splitlines():
+        if re.match(r"^\s*#+\s", line):
+            in_section = bool(re.match(r"(?i)^\s*#+\s*acceptance criteria\b", line))
+            continue
+        if in_section:
+            match = BULLET_RE.match(line)
+            if match:
+                bullets.append(match.group(1))
+    return bullets
+
+
+def is_tautological(criterion: str) -> bool:
+    return any(p.search(criterion) for p in TAUTOLOGICAL_CRITERIA)
+
+
 def lint_item(item: dict[str, Any]) -> list[dict[str, str]]:
     findings: list[dict[str, str]] = []
     slug = str(item.get("slug") or "")
@@ -174,22 +213,31 @@ def lint_item(item: dict[str, Any]) -> list[dict[str, str]]:
                 "summary has no feature-specific anchor (version path, behavior, artifact, or code symbol)",
             )
 
-    targets = [str(t).strip() for t in (item.get("target_paths") or []) if str(t).strip()]
-    if not targets:
+    fields: dict[str, list[str]] = {}
+    invalid: set[str] = set()
+    for name in LIST_FIELDS:
+        values = _string_list(item.get(name))
+        if values is None:
+            add(f"{name.replace('_', '-')}-type", "error", f"{name} must be a list of strings")
+            invalid.add(name)
+        fields[name] = values or []
+
+    targets = fields["target_paths"]
+    if not targets and "target_paths" not in invalid:
         add("target-paths", "error", "no target path; name the file or artifact the change lands in")
-    elif all(t.upper().startswith("TBD") for t in targets):
+    elif targets and all(t.upper().startswith("TBD") for t in targets):
         add("target-paths-tbd", "warning", "all target paths are TBD; flag this in the report")
 
-    criteria = [str(c).strip() for c in (item.get("acceptance_criteria") or []) if str(c).strip()]
-    if not criteria:
+    criteria = fields["acceptance_criteria"]
+    if not criteria and "acceptance_criteria" not in invalid:
         add("acceptance-criteria", "error", "no acceptance criteria")
     for criterion in criteria:
-        if any(p.search(criterion) for p in TAUTOLOGICAL_CRITERIA):
+        if is_tautological(criterion):
             add("criterion-tautological", "error", f"acceptance criterion is not observable: '{criterion}'")
         elif len(_words(criterion)) < 4:
             add("criterion-short", "warning", f"acceptance criterion may be too vague: '{criterion}'")
 
-    if not [r for r in (item.get("plan_refs") or []) if str(r).strip()]:
+    if not fields["plan_refs"] and "plan_refs" not in invalid:
         add("plan-refs", "error", "no plan scenario or task reference")
 
     description = str(item.get("description") or "")
@@ -200,6 +248,13 @@ def lint_item(item: dict[str, Any]) -> list[dict[str, str]]:
             add("description-criteria", "error", "description has no '## Acceptance criteria' section")
         if not re.search(r"(?i)\btest plan:\s*\S+", description):
             add("description-source", "error", "description has no 'Test plan: <link> @ <revision>' source line")
+        for criterion in description_criteria(description):
+            if is_tautological(criterion):
+                add(
+                    "description-criterion-tautological",
+                    "error",
+                    f"description acceptance criterion is not observable: '{criterion}'",
+                )
 
     return findings
 
@@ -224,7 +279,7 @@ def lint_items(items: list[dict[str, Any]]) -> dict[str, Any]:
                 })
             else:
                 seen_summaries[norm] = slug
-        crit = tuple(sorted(_normalize(str(c)) for c in (item.get("acceptance_criteria") or []) if str(c).strip()))
+        crit = tuple(sorted(_normalize(c) for c in (_string_list(item.get("acceptance_criteria")) or [])))
         if crit:
             if crit in seen_criteria:
                 findings.append({
@@ -252,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         data = json.loads(Path(argv[0]).read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         print(f"cannot read drafts: {exc}", file=sys.stderr)
         return 2
     if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):

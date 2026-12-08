@@ -55,15 +55,25 @@ where the change lands, and the observable condition that closes it. See
 4. **Verify the plan belongs to the feature.** Find the feature key in the plan's header,
    identifier, or metadata. If the plan names a *different* feature key (e.g. the link on
    `OCPSTRAT-3967` points at `OCPSTRAT-1969-…-test-plan.md`), stop and report the mismatch.
-   If the plan names no key at all, ask the user to confirm before continuing.
-5. Record the plan's revision: git commit SHA (local repo or `gh api` ref) or, failing that,
-   the fetch timestamp. Every draft cites it.
+   If the plan names no key: when a key was given, ask the user to confirm the plan is
+   for it; when only a path or URL was given, ask the user for the feature key, then
+   confirm the plan is for it. Do not continue without a confirmed key — step 3 needs it.
+5. Record the plan's revision so every draft cites content that can be reproduced:
+   - committed and unmodified in a local repo, or fetched by `gh api` ref → the commit SHA;
+   - local file that is modified or untracked → `working-tree sha256:<first 12 hex>` of the
+     file content (plus the base commit SHA if in a repo);
+   - other URL → `sha256:<first 12 hex>` of the fetched content and the fetch timestamp.
 
 Jira access: discover the Jira MCP tools (`mcp__plugin_jira_atlassian__*`,
 `mcp__atlassian__*`, `mcp__user_jira__*`) and acquire `cloudId` if required. If no MCP
 server responds but `JIRA_API_TOKEN` and `JIRA_URL` are set, use Jira Cloud REST
 (`/rest/api/2/issue/<key>`, `/remotelink`, `/search/jql`) with the same fields. Use one
 path consistently for the run.
+
+With the Atlassian v2 MCP server, fetch the feature (and any issue whose links you need)
+with `executeRead`, `name: "getJiraIssue"`, and `inputs.view: "evidence"`. The compact
+view drops `issuelinks` even when requested. A response without `issuelinks` counts as a
+failed fetch for step 3, not as "no links".
 
 ### Step 2: Extract deliverables from the plan
 
@@ -104,6 +114,10 @@ Gather every work item already associated with the feature:
    `issuelinks` as children.
 4. JQL `labels = "test-plan-derived" AND text ~ "<FEATURE_KEY>"`, which finds items this
    skill created earlier even after they were moved.
+5. Every key in `.work/test-plan-to-jira/<FEATURE_KEY>/created.json` (written by step 7),
+   fetched by key. Jira search can lag behind creation, so this catches items created by
+   a recent run that search does not return yet. If one of these fetches fails, the
+   inventory is incomplete.
 
 For each item keep the key, type, status, summary, description, labels, and parent. If any
 search fails, mark the inventory **incomplete**. When the inventory is incomplete, report
@@ -115,7 +129,7 @@ For each deliverable, decide from the existing items' summaries and descriptions
 
 | Result | Meaning |
 |---|---|
-| **Tracked** | An item clearly covers the deliverable's scope and done condition. A `[test-plan-to-jira]` marker naming this deliverable's slug is a fast path. |
+| **Tracked** | An item clearly covers the deliverable's scope and done condition. A `[test-plan-to-jira]` marker is a fast path only when its `feature=` equals the requested feature key and its `item=` equals this deliverable's slug. |
 | **Partially tracked** | An item covers part of it, e.g. the rollback scenario but not the RHEL 10 variant, or the unit test but not the CI wiring. Name the item and the missing part. Do not edit it. |
 | **Missing** | No item covers it. |
 | **Unknown** | The inventory is incomplete (see Step 3). |
@@ -179,22 +193,55 @@ Omit empty sections. Then offer `--create` if there are Missing deliverables.
 ### Step 7: Create (only with `--create`)
 
 1. **Refuse** when the inventory is incomplete or the plan/feature mismatch check failed.
-2. **Resolve the parent Epic.** Use `--epic` if given and validate that it exists and is an
-   Epic under the feature. Otherwise use the single engineering Epic under the feature.
-   With several Epics, assign each draft by repository or component and ask when it's
-   unclear. With **no** engineering Epic, create nothing: report that an implementation
-   Epic must exist first. Never create or infer an Epic.
-3. Show every draft with its parent and ask for approval. The user may approve all,
-   approve a subset by number, or edit drafts first.
-4. For each approved draft, follow the `jira:create` story contract and invoke
-   `jira:jira-conventions` for the project. Set:
+2. **Resolve a parent Epic for each draft.** Candidates are the feature's **engineering
+   Epics** from step 3: issue type Epic, a direct child of the feature, not in `OSDOCS`,
+   and not in a Done status category. Never create or infer an Epic. Then:
+   - **`--epic` given:** confirm it is one of the candidates. If it isn't (wrong type,
+     not under this feature, closed, or not found), stop and say why. Do not fall back
+     to another Epic. It is the parent of every draft.
+   - **One candidate:** it is the parent of every draft.
+   - **Several candidates:** for each draft, take the repository from its `Target` line
+     and pick the Epic that matches it, using the first rule that singles one out:
+     1. the Epic already has children (from step 3) whose targets or descriptions name
+        that repository;
+     2. the Epic's summary, description, or components name that repository.
+     If no rule singles out one Epic, the draft's parent is **unresolved**: list the
+     candidate Epics for it and let the user choose (see 3). Never pick by guesswork.
+   - **No candidates:** create nothing. Report that an open implementation Epic must
+     exist under the feature first, and list any closed or `OSDOCS` Epics that were
+     skipped.
+
+   Create each Story in its parent Epic's Jira project, never in the feature's project.
+3. **Ask for approval, then stop.** List every draft as a numbered line using its
+   deliverable ID, summary, and resolved parent (e.g. `D3 — Add bootc 4.22 → 5.2 upgrade
+   scenarios — parent USHIFT-1234`), then ask which to create. For an unresolved parent,
+   show the candidates instead (e.g. `parent ? (USHIFT-1234, USHIFT-1301)`). Accept these
+   replies:
+   - `all` — create every listed draft
+   - `D2 parent USHIFT-1301` — set a draft's parent; it must be one of the candidate Epics.
+     A draft with an unresolved parent cannot be created until one is set
+   - a list of IDs, e.g. `D1 D3` — create only those
+   - an edit, e.g. `edit D2: <change>` — apply the change, re-run the lint on the edited
+     draft, show it again, and ask again
+   - `none` — create nothing
+   Create nothing until the user replies. Treat an ambiguous reply, or one naming an ID
+   that isn't listed, as no approval: ask again. An approval covers only the drafts as
+   last shown; any later edit needs a fresh approval.
+4. For each approved draft, follow the `jira:create` contract for the requested `--type`
+   (`story` by default, or `task`) and invoke `jira:jira-conventions` for the project.
+   Do **not** use `jira:create`'s parent-linking fallback (create without a parent, then
+   link): if creation with the parent fails, create nothing for that draft and report
+   the error. Set:
    - `labels`: `ai-generated-jira`, `test-plan-derived`
    - `parent`: the resolved Epic
    - a final description line:
      `[test-plan-to-jira] feature=<FEATURE_KEY> item=<slug> plan-rev=<revision>`
    - Never set `fixVersions`.
-5. Read each created issue back and report its key. Never claim success without the
-   read-back. On a per-item error, record it and continue.
+5. Read each created issue back and confirm its type and parent match the request.
+   Report its key, and append `{key, slug, parent}` to
+   `.work/test-plan-to-jira/<FEATURE_KEY>/created.json`. Never claim success without the
+   read-back. If the read-back shows the wrong parent, report the issue key as needing
+   its parent fixed by hand. On a per-item error, record it and continue.
 
 Never edit, transition, or close existing items. Partial-match additions are suggestions
 for a human to apply.
