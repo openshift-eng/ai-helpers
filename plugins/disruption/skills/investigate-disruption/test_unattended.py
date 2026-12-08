@@ -12,6 +12,7 @@ import pytest
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 
 import unattended as w3
+from disruption_common.series import DISRUPTION_DASHBOARD_URL, parse_grafana_url
 
 SCHEMA_PATH = Path(__file__).parent / "references" / "result.schema.json"
 BACKEND = "openshift-api-http2-service-network-reused-connections"
@@ -244,7 +245,7 @@ def test_partial_artifact_error_is_logged_once(episode, stages, sources, monkeyp
     monkeypatch.setattr(stages.download, "process_run", partial)
     result, _ = run_cli(episode, tmp_path)
     assert [error for error in result["errors"] if error.startswith("run 1006:")] == [
-        "run 1006: fixture download incomplete"]
+        "run 1006: excluded from comparison: fixture download incomplete"]
     assert (tmp_path / "output" / "runs" / "1006" / "parsed.json").is_file()
     assert all(not run["analyzed"] for run in result["cohorts"]["after"] if run["prow_id"] == "1006")
 
@@ -327,15 +328,16 @@ def test_census_small_budgets_reserve_observations(episode, monkeypatch, limit, 
     assert {row["prow_id"] for row in found} == expected
 
 
-def test_census_diagnostics_only_include_valid_prow_ids(episode, monkeypatch):
+def test_census_diagnostics_count_all_skips_and_bound_prow_id_examples(episode, monkeypatch):
     normalized, onset, variants = w3.handoff.load_episode(episode)
-    rows = [{"prow_id": "900", "job": "invalid job", "timestamp": timestamp(-1)},
-            {"prow_id": "fixture unexpected data", "job": JOB, "timestamp": timestamp(-2)}]
+    rows = [{"prow_id": pid, "job": "invalid job", "timestamp": timestamp(-i)}
+            for i, pid in enumerate(("fixture unexpected data", "7" * 200, *map(str, range(900, 907))), 1)]
     monkeypatch.setattr(w3.sippy, "fetch_runs", fake_census(rows, []))
     errors = []
     found, _ = w3.collect_runs(normalized, [variants], onset, w3.Budget(5, 60), errors, START + timedelta(days=5))
     assert not found
-    assert errors == ["Sippy run census: skipped 2 malformed or out-of-window run record(s) (Prow IDs, up to five: 900)"]
+    assert errors == ["Sippy run census: skipped 9 malformed or out-of-window run record(s)"
+                      " (Prow IDs, up to 5: 900, 901, 902, 903, 904)"]
 
 
 def test_measurements_bypass_disk_cache_and_keep_good_batch(episode, stages, sources, monkeypatch, tmp_path):
@@ -475,6 +477,7 @@ def test_grafana_uses_established_keys_and_escapes_values(episode):
     parsed, onset, variants = w3.handoff.load_episode(episode)
     now = START + timedelta(days=4)
     actual = urlsplit(w3.handoff.grafana_link(parsed, onset, now))
+    assert actual._replace(query="").geturl() == DISRUPTION_DASHBOARD_URL
     query = parse_qs(actual.query)
     assert {k: v for k, v in query.items() if k not in ("from", "to")} == {
         "orgId": ["1"], "var-percentile": ["P95"], "var-lookback": ["7"], "var-platform": ["azure"],
@@ -482,6 +485,8 @@ def test_grafana_uses_established_keys_and_escapes_values(episode):
         "var-architectures": ["amd64"], "var-topologies": ["ha"], "var-networks": ["ovn"],
         "var-releases": ["5.0"],
     }
+    parsed_link = parse_grafana_url(actual.geturl())
+    assert parsed_link["backend"] == BACKEND and parsed_link["releases"] == episode["Release"]
     assert int(query["from"][0]) == int((onset[0] - timedelta(days=14)).timestamp() * 1000)
     assert int(query["to"][0]) == int(now.timestamp() * 1000)
     episode.update(BackendName="kube-api &%#+/()", Platform="a,b &c", OS="rhcos10")

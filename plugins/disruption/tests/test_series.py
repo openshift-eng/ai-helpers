@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 
 from disruption_common.series import (  # noqa: E402
+    DISRUPTION_DASHBOARD_URL,
     SeriesError,
     apply_master_nodes_filter,
     backend_name_warnings,
@@ -49,8 +50,7 @@ Details:
    • upgrade_type: micro
 """
 
-ALERT_LINK = (
-    "https://grafana-loki.ci.openshift.org/d/gEdw_aLvk/disruption-for-5-0-os-agnostic"
+ALERT_LINK = DISRUPTION_DASHBOARD_URL + (
     "?orgId=1&var-percentile=P95&var-platform=azure"
     "&var-backend=openshift-api-http2-service-network-reused-connections"
     "&var-upgrade_type=micro&var-master_nodes_updated=Y"

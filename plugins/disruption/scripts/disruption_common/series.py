@@ -12,6 +12,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 
 DEFAULT_SINCE_HOURS = 720
+DISRUPTION_DASHBOARD_URL = "https://grafana-loki.ci.openshift.org/d/gEdw_aLvk/disruption-for-5-0-os-agnostic"
 # DisruptionRegression* compares the last 3 days to the previous GA.
 ALERT_LOOKBACK_DAYS = "3"
 _CONNECTION_SUFFIXES = ("-new-connections", "-reused-connections")
@@ -52,6 +53,11 @@ ALERT_LABEL_TO_GRAFANA = {
     "os": "os",
     "compare_release": "compare_release",
 }
+
+# Series labels carried in the alert's dashboard link, as confirmed in public review.
+DISRUPTION_DASHBOARD_LABELS = (
+    "platform", "backend", "upgrade_type", "master_nodes_updated", "architecture", "topology", "network", "release",
+)
 
 # CLI override name -> grafana param.
 OVERRIDE_TO_GRAFANA = {

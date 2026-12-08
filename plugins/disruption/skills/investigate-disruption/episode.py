@@ -5,17 +5,12 @@ import re
 from datetime import date, datetime, time, timedelta, timezone
 from urllib.parse import urlencode, urlsplit
 
-DASHBOARD = "https://grafana-loki.ci.openshift.org/d/gEdw_aLvk/disruption-for-5-0-os-agnostic"
+from disruption_common.series import ALERT_LABEL_TO_GRAFANA, DISRUPTION_DASHBOARD_LABELS, DISRUPTION_DASHBOARD_URL
+
 VARIANTS = {
     "Platform": "Platform", "Architecture": "Architecture", "Topology": "Topology",
     "Network": "Network", "IPMode": "NetworkStack", "UpgradeType": "Upgrade",
     "FeatureSet": "FeatureSet",
-}
-# Dashboard variable names confirmed in the public PR review.
-DASHBOARD_FIELDS = {
-    "platform": "Platform", "backend": "BackendName", "upgrade_type": "UpgradeType",
-    "master_nodes_updated": "MasterNodesUpdated", "architectures": "Architecture",
-    "topologies": "Topology", "networks": "Network", "releases": "Release",
 }
 PERCENTILES = ("P50", "P75", "P95")
 CENSUS_RADIUS = timedelta(days=7)
@@ -29,6 +24,7 @@ SERIES_FIELDS = {
 
 
 def text(value, field):
+    """Return the supplied string after checking that it is safe for handoff fields."""
     if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
         raise ValueError("%s must be a nonempty string without control characters" % field)
     return value
@@ -226,5 +222,7 @@ def grafana_link(episode, onset, now=None):
     rule = dashboard_rule(episode)
     params = {"orgId": 1, "var-percentile": rule["percentile"], "var-lookback": rule["lookback"],
               "from": int(display_start.timestamp() * 1000), "to": int(display_end.timestamp() * 1000)}
-    params.update({"var-" + name: episode[column] for name, column in DASHBOARD_FIELDS.items()})
-    return DASHBOARD + "?" + urlencode(params)
+    labels = {label: episode[field] for field, label in SERIES_FIELDS.items()}
+    labels["backend"] = episode["BackendName"]
+    params.update({"var-" + ALERT_LABEL_TO_GRAFANA[label]: labels[label] for label in DISRUPTION_DASHBOARD_LABELS})
+    return DISRUPTION_DASHBOARD_URL + "?" + urlencode(params)

@@ -16,8 +16,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
 
-import episode as handoff
-
 HERE = Path(__file__).resolve().parent
 for library in (HERE / "scripts", HERE.parent.parent / "scripts"):
     if (library / "disruption_common").is_dir():
@@ -27,15 +25,16 @@ for library in (HERE / "scripts", HERE.parent.parent / "scripts"):
 from disruption_common import gcs, known_issues, payloads, sippy, state  # noqa: E402
 from disruption_common.process import run_in_process_group  # noqa: E402
 from disruption_common.stats import percentile  # noqa: E402
+import episode as handoff  # noqa: E402
 import jira_handoff  # noqa: E402
+from jira_handoff import AFTER, BEFORE, INVESTIGATION_FILE, QUERY_FILE, REPORT_FILE, RESULT_FILE, SIDES  # noqa: E402
 
 # Three investigations can spend at most 24 of the 25 disruption requests per
 # rolling hour. Retries and recursive splits use the same attempt allowance.
 MAX_DISRUPTION_ATTEMPTS = 8
 RATE_LIMIT_WAIT = 15
-SIDES = ("before", "after")
-RESULT_FILE = "result.json"
-REPORT_FILE = "report.md"
+MAX_SKIPPED_IDS = 5
+MAX_PROW_ID_DIGITS = 20
 MECHANISMS = {
     "OVSVswitchdLog during disruption": "networking",
     "kube-apiserver rollouts with disruption inside": "apiserver",
@@ -100,10 +99,12 @@ class Budget:
         self.sippy_errors = set()
 
     def remaining(self):
+        """Return the unspent wall-clock budget in seconds."""
         return max(0, self.deadline - time.monotonic())
 
     @staticmethod
     def expire(_signum=None, _frame=None):
+        """Raise the same deadline exception for the timer and explicit checks."""
         raise DeadlineReached("wall-clock time limit reached")
 
     def run(self, func, *args, **kwargs):
@@ -122,6 +123,7 @@ class Budget:
             signal.signal(signal.SIGALRM, handler)
 
     def disruption_batch(self, ids):
+        """Fetch raw disruption rows for the Prow IDs using the shared attempt budget."""
         if self.retry_blocked:
             raise sippy.SippyError("insufficient time for Sippy rate-limit backoff")
         if self.attempts >= MAX_DISRUPTION_ATTEMPTS:
@@ -141,6 +143,7 @@ class Budget:
         return sippy.fetch_disruption_batch(ids, follow_redirects=False)
 
     def retry_sleep(self, seconds):
+        """Wait for a retry only if it fits before the wall-clock deadline."""
         if seconds >= self.remaining():
             self.retry_blocked = True
             self.reasons.add("time_limit")
@@ -204,24 +207,27 @@ def collect_runs(episode, combinations, onset, budget, errors, now):
             budget.reasons.add("run_limit")
             continue
         batch, truncated = census_window(episode["Release"], combinations, lower, upper, allowance, budget, errors)
-        skipped = []
+        skipped = 0
+        skipped_ids = []
         for row in batch:
             pid, job = str(row.get("prow_id", "")), row.get("job")
-            if (len(rows) < budget.max_runs and BUILD_ID.fullmatch(pid) and
+            valid_id = BUILD_ID.fullmatch(pid)
+            if (len(rows) < budget.max_runs and valid_id and
                     isinstance(job, str) and SAFE_JOB.fullmatch(job) and
                     lower <= sippy.parse_timestamp(row.get("timestamp")) < upper):
                 rows[pid] = row
             else:
-                skipped.append(pid if BUILD_ID.fullmatch(pid) else None)
+                skipped += 1
+                if valid_id and len(pid) <= MAX_PROW_ID_DIGITS and len(skipped_ids) < MAX_SKIPPED_IDS:
+                    skipped_ids.append(pid)
         free = allowance - len(batch)
         charged += len(batch)
         if truncated:
             budget.reasons.add("run_limit")
         if skipped:
-            ids = ", ".join([pid for pid in skipped if pid][:5])
-            detail = " (Prow IDs, up to five: %s)" % ids if ids else ""
+            detail = " (Prow IDs, up to %d: %s)" % (MAX_SKIPPED_IDS, ", ".join(skipped_ids)) if skipped_ids else ""
             errors.append("Sippy run census: skipped %d malformed or out-of-window run record(s)%s" %
-                          (len(skipped), detail))
+                          (skipped, detail))
     return list(rows.values()), (ranges[0][0], max(end, ranges[-1][1]))
 
 
@@ -275,7 +281,7 @@ def measure_runs(episode, rows, budget, errors, stages):
 
 
 def select_cohorts(stages, trend, runs, onset):
-    """Use the strongest practical increase within the onset window."""
+    """Return cohorts, their optional trend transition, and their UTC bounds."""
     start, end = onset
     transitions = [t for t in (trend or {}).get("transitions", ())
                    if start <= sippy.parse_timestamp(t["at"]) < end]
@@ -298,17 +304,17 @@ def select_cohorts(stages, trend, runs, onset):
         radius_days += (end - start).total_seconds() / (2 * 86400)
     cohorts = stages.cohorts.build_around(candidates, split, window_days=radius_days, allow_partial=True)
     radius = timedelta(days=radius_days)
-    windows = {"before": (split - radius, before_end), "after": (after_start, split + radius)}
+    windows = {BEFORE: (split - radius, before_end), AFTER: (after_start, split + radius)}
     return cohorts, transition, windows
 
 
 def analyze_run(stages, run, backend, runs_dir, errors):
-    """Collect then parse one Prow run with exactly the requested probe."""
+    """Collect one Prow run and return its parsed evidence or None if excluded."""
     bid = run["prow_id"]
     artifacts = stages.download.process_run(run["job"], bid, str(runs_dir), gather=True)
     download_error = artifacts.get("error")
     if download_error:
-        errors.append("run %s: %s" % (bid, download_error))
+        errors.append("run %s: excluded from comparison: %s" % (bid, download_error))
     for name in ("gather_error", "payload_warning"):
         if artifacts.get(name):
             errors.append("run %s: %s" % (bid, artifacts[name]))
@@ -353,6 +359,7 @@ def analyze_cohorts(stages, cohorts, backend, runs_dir, budget, errors):
 
 
 def component_for_signal(signal_name):
+    """Return the triage component for a recognized comparison signal, or None."""
     """Suggest a routing category from a mechanism, never from the platform or backend."""
     return next((component for prefix, component in MECHANISMS.items()
                  if signal_name == prefix or signal_name.startswith(prefix + " (")), None)
@@ -361,7 +368,7 @@ def component_for_signal(signal_name):
 def compare_evidence(stages, cohorts, parsed, rules):
     """Return the comparison matrix and corroborated mechanisms for specific jobs."""
     jobs = {side: {r["job"] for r in cohorts[side] if r["prow_id"] in parsed[side]} for side in SIDES}
-    shared = jobs["before"] & jobs["after"]
+    shared = jobs[BEFORE] & jobs[AFTER]
     matrix, _ = stages.compare.build_matrix(parsed)
     # Require repeatability on the same job. Pooling unequal job mixes can
     # otherwise turn a job-specific signal into a false before/after change.
@@ -374,15 +381,15 @@ def compare_evidence(stages, cohorts, parsed, rules):
         stats = {side: stages.trend.summarize([r["seconds"] for r in cohorts[side]
                                               if r["prow_id"] in same_job[side]]) for side in SIDES}
         keys = {rule["percentile"].lower() for rule in rules}
-        if not stages.trend.is_practical(stats["before"], stats["after"]) or not any(
-                stats["after"][key] > stats["before"][key] for key in keys):
+        if not stages.trend.is_practical(stats[BEFORE], stats[AFTER]) or not any(
+                stats[AFTER][key] > stats[BEFORE][key] for key in keys):
             continue
         comparison, _ = stages.compare.build_matrix(same_job)
         strengthened = {row["signal"] for row in comparison if row["suggested"] in ("new", "more in after")}
         for row in comparison:
             signal_name = row["signal"]
             component = component_for_signal(signal_name)
-            if not component or signal_name not in strengthened or row["after"]["runs"] < 2:
+            if not component or signal_name not in strengthened or row[AFTER]["runs"] < 2:
                 continue
             # The appearance of disruption can create overlap with an unchanged symptom.
             if row["kind"] == "rollout":
@@ -391,7 +398,7 @@ def compare_evidence(stages, cohorts, parsed, rules):
                 context = signal_name.replace(" during disruption (", " (", 1)
             if context in strengthened:
                 mechanisms.append({"signal": signal_name, "component": component,
-                                   "job": job, "before": row["before"], "after": row["after"]})
+                                   "job": job, BEFORE: row[BEFORE], AFTER: row[AFTER]})
     return matrix, mechanisms
 
 
@@ -399,8 +406,8 @@ def job_suspects(stages, aligned, images, arch, cache_dir, runs_dir, errors, job
     """Shortlist component changes using one job's parsed runs."""
     releases = {side: [payloads.payload_tag(r["target_payload"]) for r in aligned[side]
                        if r.get("target_payload")] for side in SIDES}
-    before = releases["before"][-1] if releases["before"] else None
-    after = releases["after"][0] if releases["after"] else None
+    before = releases[BEFORE][-1] if releases[BEFORE] else None
+    after = releases[AFTER][0] if releases[AFTER] else None
     suspects = []
     if before and after and before != after:
         seen = set()
@@ -427,8 +434,8 @@ def job_suspects(stages, aligned, images, arch, cache_dir, runs_dir, errors, job
         if component["label"] != "changed" or not images.intersection(component["tags"]):
             continue
         repo = component["repo"]
-        if not component["before"] or not component["after"]:
-            missing = "before" if not component["before"] else "after"
+        if not component[BEFORE] or not component[AFTER]:
+            missing = BEFORE if not component[BEFORE] else AFTER
             errors.append("change suspects for %s: no %s component commit evidence for %s" % (job, missing, repo))
             continue
         suspects.append(dict(component=repo, summary="Component commit differs between the parsed cohorts", url=None))
@@ -493,7 +500,7 @@ def verdict_for(episode, cohorts, transition, mechanisms, budget, errors):
         return "partially explained", ("The compared runs show a changed mechanism during the disruption. "
                                        "The triggering change is unconfirmed.")
     before, after = (cohorts["population"][side] for side in SIDES)
-    shared = {run["job"] for run in cohorts["before"]} & {run["job"] for run in cohorts["after"]}
+    shared = {run["job"] for run in cohorts[BEFORE]} & {run["job"] for run in cohorts[AFTER]}
     healthy = not errors and not budget.reasons and shared and min(before["n"], after["n"]) >= 5
     if (episode.get("within_historical_range") is True and episode["JobRuns"] >= 20
             and episode["Relevance"] >= 2 and healthy and not transition
@@ -536,7 +543,7 @@ def investigate(episode, onset, variants, combinations, stages, output, cache_di
     request["change_candidates"] = change_candidates
     request["episode"] = episode
     request["cohorts"] = {side: cohorts[side] for side in SIDES}
-    state.write_json_atomic(str(output / "jira-queries.json"), request, indent=2)
+    state.write_json_atomic(str(output / QUERY_FILE), request, indent=2)
     jira, jira_errors = jira_handoff.unavailable(), []
     if jira_adapter:
         jira, coverage_errors = stage(budget, jira_errors, "Jira read", read_jira_adapter, request, jira_adapter,
@@ -576,7 +583,7 @@ def investigate(episode, onset, variants, combinations, stages, output, cache_di
     notes = (trend or {}).get("caveats", []) + cohorts["notes"]
     finalization = dict(version=1, baseline=baseline,
                         evidence_digest=jira_handoff.evidence_digest(result, request, baseline, notes))
-    state.write_json_atomic(str(output / "investigation.json"),
+    state.write_json_atomic(str(output / INVESTIGATION_FILE),
                             {"episode": episode, "variants": variants, "trend": trend, "runs": runs,
                              "cohorts": cohorts, "comparison": matrix, "notes": notes,
                              "jira_finalization": finalization}, indent=2)
@@ -623,8 +630,8 @@ def report(result, notes):
         out.append("")
     out += ["## Mechanisms and change suspects", ""]
     out += ["- %s in %s (%d/%d after, %d/%d before)" %
-            (line(m["signal"]), line(m["job"]), m["after"]["runs"], m["after"]["of"],
-             m["before"]["runs"], m["before"]["of"]) for m in result["mechanisms"]]
+            (line(m["signal"]), line(m["job"]), m[AFTER]["runs"], m[AFTER]["of"],
+             m[BEFORE]["runs"], m[BEFORE]["of"]) for m in result["mechanisms"]]
     if not result["mechanisms"]:
         out.append("No changed mechanism was demonstrated in the available cohorts.")
     out += ["- %s %s" % (line(s["summary"]), "(<%s>)" % s["url"] if s["url"] else "")
@@ -675,8 +682,7 @@ def investigate_from_args(args, parser):
         budget = Budget(args.time_limit_seconds, args.max_runs)
         output = args.output_dir.resolve()
         adapter = args.jira_adapter.resolve() if args.jira_adapter else None
-        if any((output / name).exists() for name in (RESULT_FILE, REPORT_FILE, "investigation.json",
-                                                     "jira-queries.json")):
+        if any((output / name).exists() for name in (RESULT_FILE, REPORT_FILE, INVESTIGATION_FILE, QUERY_FILE)):
             raise ValueError("output directory already contains an investigation; choose a new directory")
     except (OSError, ValueError, OverflowError, sippy.SippyError) as error:
         parser.error(str(error))

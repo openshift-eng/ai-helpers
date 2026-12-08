@@ -7,6 +7,11 @@ import re
 import episode
 from disruption_common import known_issues
 
+BEFORE, AFTER = SIDES = ("before", "after")
+RESULT_FILE = "result.json"
+REPORT_FILE = "report.md"
+QUERY_FILE = "jira-queries.json"
+INVESTIGATION_FILE = "investigation.json"
 ISSUE_KEY = re.compile(r"(?:TRT|OCPBUGS)-[1-9][0-9]*")
 REASONS = {
     "credentials_unavailable": "Jira read credentials unavailable",
@@ -113,9 +118,9 @@ def read_object(path, label):
 
 def prepare_finalization(output, matches_path):
     """Load one investigation and return the updated result and original report notes."""
-    result = read_object(output / "result.json", "result.json")
-    request = read_object(output / "jira-queries.json", "jira-queries.json")
-    state = read_object(output / "investigation.json", "investigation.json")
+    result = read_object(output / RESULT_FILE, RESULT_FILE)
+    request = read_object(output / QUERY_FILE, QUERY_FILE)
+    state = read_object(output / INVESTIGATION_FILE, INVESTIGATION_FILE)
     finalization = state.get("jira_finalization")
     if not isinstance(finalization, dict) or type(finalization.get("version")) is not int or finalization["version"] != 1:
         raise ValueError("investigation.json lacks supported Jira finalization state")
@@ -136,10 +141,10 @@ def prepare_finalization(output, matches_path):
             or not isinstance(request.get("change_candidates"), list)
             or any(request.get(field) != result.get(field) for field in ("episode", "mechanisms", "cohorts", "suspects"))
             or state.get("episode") != result.get("episode")
-            or result.get("cohorts") != {side: cohorts.get(side) for side in ("before", "after")}
+            or result.get("cohorts") != {side: cohorts.get(side) for side in SIDES}
             or finalization.get("evidence_digest") != evidence_digest(result, request, baseline, notes)):
         raise ValueError("result or Jira query context does not match the recorded investigation")
-    if not (output / "report.md").is_file():
+    if not (output / REPORT_FILE).is_file():
         raise ValueError("the investigation report is missing")
     jira, errors = parse_matches(read_object(matches_path, "Jira matches"), request)
     apply_matches(result, baseline, jira, errors)

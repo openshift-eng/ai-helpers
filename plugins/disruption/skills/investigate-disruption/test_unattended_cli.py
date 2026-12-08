@@ -114,7 +114,15 @@ if Path(sys.argv[0]).name == "jira-read":
         print("fixture raw adapter stderr", file=sys.stderr)
         if mode == "jira-bad-exit":
             sys.exit(7)
-        print("fixture malformed stdout" if mode == "jira-bad-json" else '{"complete":true,"matches":[42]}')
+        if mode == "jira-bad-json":
+            print("fixture malformed stdout")
+        elif mode == "jira-bad-item":
+            print('{"complete":true,"matches":[42]}')
+        elif mode == "jira-bad-fields":
+            print(json.dumps({"complete": True, "matches": [{
+                "key": data["jira_keys"]["demonstrated"], "classification": "demonstrated",
+                "accounts_for_change": "fixture malformed stdout",
+            }]}))
         sys.exit(0)
     if mode == "no-credentials":
         print(json.dumps({"complete": False, "matches": [], "reason": "credentials_unavailable"}))
@@ -261,7 +269,8 @@ def test_cli_returns_evidence_when_jira_credentials_are_unavailable(invoke_cli):
 @pytest.mark.parametrize("mode,message", [
     ("jira-bad-exit", "read-only Jira adapter exited 7"),
     ("jira-bad-json", "read-only Jira adapter returned invalid JSON"),
-    ("jira-bad-fields", "each Jira match must be an object"),
+    ("jira-bad-item", "each Jira match must be an object"),
+    ("jira-bad-fields", "Jira match accounts_for_change must be boolean"),
 ])
 def test_cli_adapter_failures_retain_evidence_without_raw_diagnostics(invoke_cli, mode, message):
     result, directory = invoke_cli(mode, jira=True)
