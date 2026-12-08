@@ -12,6 +12,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 
 DEFAULT_SINCE_HOURS = 720
+DISRUPTION_DASHBOARD_URL = "https://grafana-loki.ci.openshift.org/d/gEdw_aLvk/disruption-for-5-0-os-agnostic"
 # DisruptionRegression* compares the last 3 days to the previous GA.
 ALERT_LOOKBACK_DAYS = "3"
 _CONNECTION_SUFFIXES = ("-new-connections", "-reused-connections")
@@ -52,6 +53,11 @@ ALERT_LABEL_TO_GRAFANA = {
     "os": "os",
     "compare_release": "compare_release",
 }
+
+# Series labels carried in the alert's dashboard link, as confirmed in public review.
+DISRUPTION_DASHBOARD_LABELS = (
+    "platform", "backend", "upgrade_type", "master_nodes_updated", "architecture", "topology", "network", "release",
+)
 
 # CLI override name -> grafana param.
 OVERRIDE_TO_GRAFANA = {
@@ -190,13 +196,14 @@ def split_backends(value):
     return [part.strip() for part in str(value).split(",") if part.strip()]
 
 
-def expand_backend_selectors(selectors):
+def expand_backend_selectors(selectors, *, exact=False):
     """Return the exact backend names a selector or list of selectors scores.
 
     A name that already ends in -new-connections or -reused-connections matches
     only itself. A bare base name matches only those two connection variants.
     Derived probes (localhost, http1/http2, service-network, internal-lb) and
     cache-* backends match only when their exact name was requested.
+    With `exact=True`, keep each selector as a literal backend name.
     """
     if isinstance(selectors, str):
         selectors = [selectors]
@@ -204,7 +211,7 @@ def expand_backend_selectors(selectors):
     for selector in selectors or []:
         if not selector:
             continue
-        if selector.endswith(_CONNECTION_SUFFIXES):
+        if exact or selector.endswith(_CONNECTION_SUFFIXES):
             names.add(selector)
         else:
             for suffix in _CONNECTION_SUFFIXES:
@@ -393,7 +400,7 @@ def filter_disruption_data(disruption_data, selectors):
     return filtered
 
 
-def disruption_peak(disruption_entries, selectors):
+def disruption_peak(disruption_entries, selectors, *, exact=False):
     """Return (seconds, backend_name) for the highest exact selected match.
 
     seconds is None when there is no disruption data for the run on the
@@ -401,7 +408,7 @@ def disruption_peak(disruption_entries, selectors):
     job does not measure them, or the name is misspelled). A measured backend
     has a row even at 0s, so a missing one is unknown, not 0s.
     """
-    allowed = expand_backend_selectors(selectors)
+    allowed = expand_backend_selectors(selectors, exact=exact)
     if not disruption_entries:
         return None, None
     best_secs = None

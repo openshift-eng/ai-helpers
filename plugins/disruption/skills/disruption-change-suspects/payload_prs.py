@@ -82,21 +82,55 @@ def fetch_json(url, timeout=FETCH_TIMEOUT):
         raise ChangelogError("the release controller returned invalid JSON for %s: %s" % (url, e))
 
 
+def component_matches(name, repo, wanted):
+    """Match an image or repository basename against lowercase component names."""
+    return name.lower() in wanted or repo.rsplit("/", 1)[-1].lower() in wanted
+
+
+def _changelog_object(data, field):
+    value = data.get(field)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ChangelogError("unexpected changelog %s object" % field)
+    return value
+
+
+def _changelog(data):
+    if not isinstance(data, dict):
+        raise ChangelogError("unexpected changelog response")
+    return _changelog_object(data, "changeLogJson")
+
+
+def _changelog_items(data, field):
+    items = data.get(field)
+    if items is None:
+        return []
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise ChangelogError("unexpected changelog %s array" % field)
+    return items
+
+
 def components(data, only=None):
     """Updated components with their PRs, from a release controller changelog response."""
-    changelog = (data or {}).get("changeLogJson") or {}
+    changelog = _changelog(data)
     wanted = {c.lower() for c in only or []}
     result = []
-    for image in changelog.get("updatedImages") or []:
+    for image in _changelog_items(changelog, "updatedImages"):
         name = image.get("name", "")
         path = image.get("path", "")
+        if not isinstance(name, str) or (path and not isinstance(path, str)):
+            raise ChangelogError("unexpected changelog image name or repository path")
         repo = re.sub(r"^https://github\.com/([^/]+/[^/]+).*$", r"\1", path) if path else ""
-        if wanted and name.lower() not in wanted and repo.split("/")[-1].lower() not in wanted:
+        if wanted and not component_matches(name, repo, wanted):
             continue
         prs = []
-        for commit in image.get("commits") or []:
-            prs.append({"title": commit.get("subject", ""), "url": commit.get("pullURL", ""),
-                        "number": commit.get("pullID"), "issues": sorted((commit.get("issues") or {}).keys())})
+        for commit in _changelog_items(image, "commits"):
+            title = commit.get("subject", "")
+            if title is not None and not isinstance(title, str):
+                raise ChangelogError("unexpected changelog commit subject")
+            prs.append({"title": title, "url": commit.get("pullURL", ""),
+                        "number": commit.get("pullID"), "issues": sorted(_changelog_object(commit, "issues"))})
         result.append({"component": name, "repo": repo, "compare_url": image.get("fullChangeLog", ""), "prs": prs})
     result.sort(key=lambda c: c["component"])
     return result
@@ -108,8 +142,8 @@ def _check_complete(data, from_tag, to_tag):
     The release controller answers 200 with an empty changeLogJson when generating the
     changelog outlasts its internal wait, which would otherwise read as zero PRs.
     """
-    changelog = (data or {}).get("changeLogJson") or {}
-    got = ((changelog.get("from") or {}).get("name"), (changelog.get("to") or {}).get("name"))
+    changelog = _changelog(data)
+    got = tuple(_changelog_object(changelog, field).get("name") for field in ("from", "to"))
     if got != (from_tag, to_tag):
         raise ChangelogError("the release controller has not finished the changelog for %s..%s yet; "
                              "retry in a minute" % (from_tag, to_tag))
@@ -171,10 +205,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         data, url = load_changelog(args.from_tag, args.to_tag, args.arch, args.cache_dir or None)
+        comps = components(data, args.component)
     except ChangelogError as e:
         print("Error: %s" % e, file=sys.stderr)
         return 1
-    comps = components(data, args.component)
     if args.format == "json":
         print(json.dumps({"from": args.from_tag, "to": args.to_tag, "source": url, "components": comps}, indent=2))
     else:

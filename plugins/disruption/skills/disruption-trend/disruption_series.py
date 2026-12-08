@@ -216,7 +216,7 @@ def choose_bucket(days):
     return "month"
 
 
-def build_runs(rows, disruption_data, selectors, failed=None):
+def build_runs(rows, disruption_data, selectors, failed=None, *, exact=False):
     """Per-run records, oldest first.
 
     seconds is None when the disruption API has no rows for the run on the
@@ -230,7 +230,7 @@ def build_runs(rows, disruption_data, selectors, failed=None):
     for row in rows:
         pid = str(row.get("prow_id", ""))
         entries = disruption_data.get(pid) or []
-        seconds, backend = series_mod.disruption_peak(entries, selectors)
+        seconds, backend = series_mod.disruption_peak(entries, selectors, exact=exact)
         liveness = any(e.get("backend_name") in LIVENESS_BACKENDS and (e.get("disruption_seconds") or 0) > 0
                        for e in entries)
         tag = next((e.get("release_tag") for e in entries if e.get("release_tag")), "")

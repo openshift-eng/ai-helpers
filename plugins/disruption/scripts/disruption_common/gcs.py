@@ -8,6 +8,8 @@ import os
 import re
 import subprocess
 
+from .process import run_in_process_group
+
 GCS_BUCKET = "test-platform-results-public"
 GCLOUD_TIMEOUT_SECONDS = 120
 
@@ -74,7 +76,8 @@ def run_gcloud(args, timeout=GCLOUD_TIMEOUT_SECONDS):
     """
     command_name = " ".join(args[:3]) if len(args) >= 3 else "gcloud"
     try:
-        result = subprocess.run(
+        run = run_in_process_group if os.name == "posix" else subprocess.run
+        result = run(
             args,
             capture_output=True,
             text=True,

@@ -1,0 +1,28 @@
+{
+  "items": [
+    {
+      "source": "EtcdLeadership",
+      "level": "Warning",
+      "from": "2026-05-09T01:00:00Z",
+      "to": null,
+      "locator": {"keys": {"etcd-member": "fixture-member", "node": "fixture-node"}},
+      "message": {"humanMessage": "Fixture leadership event."}
+    },
+    {
+      "source": "Disruption",
+      "level": "Warning",
+      "from": "2026-05-09T01:00:00Z",
+      "to": "2026-05-09T01:01:00Z",
+      "locator": {"keys": {"backend-disruption-name": "fixture-api-reused-connections"}},
+      "message": {"humanMessage": "Fixture disruption: EOF."}
+    },
+    {
+      "source": "Disruption",
+      "level": "Info",
+      "from": "2026-05-09T01:01:00Z",
+      "to": null,
+      "locator": {"keys": {"backend-disruption-name": "fixture-api-reused-connections"}},
+      "message": {"reason": "DisruptionEnded", "humanMessage": "Fixture recovery event."}
+    }
+  ]
+}

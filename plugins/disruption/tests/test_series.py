@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 
 from disruption_common.series import (  # noqa: E402
+    DISRUPTION_DASHBOARD_URL,
     SeriesError,
     apply_master_nodes_filter,
     backend_name_warnings,
@@ -49,8 +50,7 @@ Details:
    • upgrade_type: micro
 """
 
-ALERT_LINK = (
-    "https://grafana-loki.ci.openshift.org/d/gEdw_aLvk/disruption-for-5-0-os-agnostic"
+ALERT_LINK = DISRUPTION_DASHBOARD_URL + (
     "?orgId=1&var-percentile=P95&var-platform=azure"
     "&var-backend=openshift-api-http2-service-network-reused-connections"
     "&var-upgrade_type=micro&var-master_nodes_updated=Y"
@@ -135,6 +135,14 @@ def test_disruption_peak_uses_exact_names_only():
     assert disruption_peak(entries, ["oauth-api-new-connections"]) == (None, None)
     assert disruption_peak([], ["kube-api-new-connections"]) == (None, None)
     assert filter_disruption_data({"1": entries}, ["kube-api-new-connections"]) == {"1": entries[2:]}
+
+
+@pytest.mark.parametrize("selectors", ["kube-api", ["kube-api"]])
+def test_disruption_peak_exact_selectors_are_literal(selectors):
+    entries = [{"backend_name": name, "disruption_seconds": seconds}
+               for name, seconds in (("kube-api", 4), ("kube-api-new-connections", 80), ("k", 90))]
+    assert disruption_peak(entries, selectors, exact=True) == (4, "kube-api")
+    assert disruption_peak(entries, selectors) == (80, "kube-api-new-connections")
 
 
 def test_parse_grafana_url_extracts_vars():

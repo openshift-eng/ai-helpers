@@ -33,11 +33,12 @@ RELEASE_IMAGE_* env.
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 # disruption_common is in the disruption plugin's scripts/ directory: two levels
 # up when the whole plugin is installed (Claude Code), and inside each skill's
@@ -59,8 +60,9 @@ else:
     sys.exit("Error: disruption_common library not found. Install the whole disruption plugin; "
              "the library is its scripts/disruption_common. Looked in: %s" % ", ".join(_LIB_PARENTS))
 
-from disruption_common.intervals import backend_matches_filter, load_items  # noqa: E402
+from disruption_common.intervals import backend_matches_filter, load_items, parse_ts  # noqa: E402
 from disruption_common.payloads import extract_payloads, payload_tag, payloads_from_clusterversion  # noqa: E402
+from disruption_common.series import expand_backend_selectors  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -82,11 +84,6 @@ def classify_backend(name):
 # Timestamp helpers
 # ---------------------------------------------------------------------------
 
-def parse_ts(ts_str):
-    """Parse an ISO timestamp string to datetime."""
-    return datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-
-
 def fmt_ts(dt):
     """Format datetime back to a short timestamp."""
     return dt.strftime("%H:%M:%SZ")
@@ -96,8 +93,9 @@ def fmt_ts(dt):
 # Core extraction
 # ---------------------------------------------------------------------------
 
-def extract_disruptions(items, backend_filter=None):
+def extract_disruptions(items, backend_filter=None, *, exact=False):
     """Extract disruption Error/Warning events, optionally filtered by backend names."""
+    selected = expand_backend_selectors(backend_filter, exact=exact)
     results = []
     for item in items:
         if item.get("source") != "Disruption":
@@ -110,7 +108,7 @@ def extract_disruptions(items, backend_filter=None):
         if not backend:
             continue
 
-        if backend_filter and not backend_matches_filter(backend, backend_filter):
+        if backend_filter and backend not in selected:
             continue
 
         disruption_path = keys.get("disruption", "")
@@ -405,10 +403,9 @@ def parse_revision_message(message):
 def extract_revision_rollouts(items):
     """Extract static-pod revision rollouts from OperatorState intervals.
 
-    Consecutive intervals for the same operator and target revision that
-    touch or overlap are merged into one rollout. Returns rollouts sorted by
-    start, each with operator, from_revision, to_revision, from, to,
-    duration_seconds and message.
+    Consecutive bounded intervals for the same operator and target revision
+    that touch or overlap are merged into one rollout. Intervals with an
+    unknown end are kept separately with no duration.
     """
     raw = []
     seen = set()
@@ -440,7 +437,11 @@ def extract_revision_rollouts(items):
 
     raw.sort(key=lambda r: (r["operator"], r["from"]))
     merged = []
+    open_rollouts = []
     for r in raw:
+        if r["to"] is None:
+            open_rollouts.append(dict(r, duration_seconds=None))
+            continue
         prev = merged[-1] if merged else None
         if (prev and prev["operator"] == r["operator"]
                 and prev["to_revision"] == r["to_revision"]
@@ -453,6 +454,7 @@ def extract_revision_rollouts(items):
 
     for r in merged:
         r["duration_seconds"] = _seconds(r["from"], r["to"])
+    merged.extend(open_rollouts)
     merged.sort(key=lambda r: (r["from"], r["operator"]))
     return merged
 
@@ -475,7 +477,8 @@ def link_rollouts_to_episodes(rollouts, episode_data, slack_seconds=ROLLOUT_SLAC
     slack = timedelta(seconds=slack_seconds)
     for r in rollouts:
         r_from = parse_ts(r["from"]) - slack
-        r_to = parse_ts(r["to"]) + slack
+        # An unknown end contributes only the observed start to overlap.
+        r_to = parse_ts(r["to"] or r["from"]) + slack
         inside = [ep["index"] for ep in episodes
                   if parse_ts(ep["from"]) <= r_to and parse_ts(ep["to"]) >= r_from]
         r["episode_indices"] = inside
@@ -650,7 +653,7 @@ def _collect_context(items, sources, keep):
             continue
 
         item_from = parse_ts(item["from"])
-        item_to = parse_ts(item.get("to", item["from"]))
+        item_to = parse_ts(item["to"]) if item.get("to") is not None else item_from
         if not keep(item_from, item_to):
             continue
 
@@ -747,6 +750,8 @@ def summarize_cloud_metrics(events):
         # "Average value of 100.00 for metric OS Disk IOPS Consumed Percentage is over the threshold of 50.00"
         try:
             value = float(msg.split("value of ")[1].split(" for")[0])
+            if not math.isfinite(value):
+                continue
             metric_name = msg.split("for metric ")[1].split(" is over")[0]
             metrics[metric_name]["count"] += 1
             if value > metrics[metric_name]["max_value"]:
@@ -1240,9 +1245,10 @@ def format_text(data):
         for r in rollouts:
             eps = r.get("episode_indices") or []
             where = f"episodes {','.join(str(i) for i in eps)}" if eps else "no disruption episodes"
+            end = r["to"] or "end unknown"
             lines.append(
                 f"  {r['operator']} {r['from_revision']}->{r['to_revision']} | "
-                f"{r['from']}-{r['to']} ({_fmt_minutes(r['duration_seconds'])}) | {where}"
+                f"{r['from']}-{end} ({_fmt_minutes(r['duration_seconds'])}) | {where}"
             )
         lines.append("")
 
@@ -1326,6 +1332,29 @@ def format_text(data):
 # Main
 # ---------------------------------------------------------------------------
 
+def analyze_timelines(items, backend_filter=None, window=60, *, exact=False):
+    """Return the run evidence shared by the CLI and the unattended workflow."""
+    disruptions = extract_disruptions(items, backend_filter, exact=exact)
+    network_liveness = extract_network_liveness(items)
+    concurrent = extract_concurrent_events(items, disruptions, window)
+    run_context = extract_run_context(items)
+    source_analysis = analyze_source_nodes(disruptions)
+    episode_data = analyze_episodes(disruptions)
+    rollouts = link_rollouts_to_episodes(extract_revision_rollouts(items), episode_data)
+    summary = generate_summary(disruptions, network_liveness, concurrent, source_analysis,
+                               episode_data, rollouts)
+    return {
+        "disruptions": disruptions,
+        "concurrent_events": concurrent,
+        "run_context": run_context,
+        "source_node_analysis": source_analysis,
+        "network_liveness": network_liveness,
+        "episodes": episode_data,
+        "revision_rollouts": rollouts,
+        "summary": summary,
+    }
+
+
 def main():
     """Parse the timeline files and print the disruption report as text or JSON."""
     parser = argparse.ArgumentParser(
@@ -1369,17 +1398,9 @@ def main():
     backend_filter = args.backends.split(",") if args.backends else None
 
     items = load_items(args.files)
-    disruptions = extract_disruptions(items, backend_filter)
-    network_liveness = extract_network_liveness(items)
-    concurrent = extract_concurrent_events(items, disruptions, args.window)
-    run_context = extract_run_context(items)
-    source_analysis = analyze_source_nodes(disruptions)
-    episode_data = analyze_episodes(disruptions)
-    rollouts = link_rollouts_to_episodes(extract_revision_rollouts(items), episode_data)
-    payloads = find_payloads(args.files, items, args.prowjob)
-    summary = generate_summary(disruptions, network_liveness, concurrent, source_analysis,
-                               episode_data, rollouts)
-    links = generate_links(args.job_name, args.build_id, args.target, args.files)
+    data = analyze_timelines(items, backend_filter, args.window)
+    data["payloads"] = find_payloads(args.files, items, args.prowjob)
+    data["links"] = generate_links(args.job_name, args.build_id, args.target, args.files)
 
     blast_radius = None
     if args.blast_radius and not backend_filter:
@@ -1387,21 +1408,8 @@ def main():
     elif args.blast_radius and backend_filter:
         all_disruptions = extract_disruptions(items, backend_filter=None)
         blast_radius = format_blast_radius(all_disruptions, backend_filter)
-
-    data = {
-        "disruptions": disruptions,
-        "concurrent_events": concurrent,
-        "run_context": run_context,
-        "source_node_analysis": source_analysis,
-        "network_liveness": network_liveness,
-        "episodes": episode_data,
-        "revision_rollouts": rollouts,
-        "payloads": payloads,
-        "summary": summary,
-        "links": links,
-    }
-    if blast_radius is not None:
-        data["blast_radius"] = blast_radius
+        if blast_radius is not None:
+            data["blast_radius"] = blast_radius
 
     if args.format == "json":
         json.dump(data, sys.stdout, indent=2)

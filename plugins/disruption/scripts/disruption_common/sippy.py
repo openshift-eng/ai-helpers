@@ -139,10 +139,16 @@ def _retry_after_seconds(headers, now=None):
     return None
 
 
-def _get_json(url, what):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _get_json(url, what, *, follow_redirects=True):
     """Fetch and decode JSON from url. Raises SippyError naming what was being fetched."""
     try:
-        with urllib.request.urlopen(url, timeout=60) as resp:
+        open_url = urllib.request.urlopen if follow_redirects else urllib.request.build_opener(_NoRedirect()).open
+        with open_url(url, timeout=60) as resp:
             body = resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         try:
@@ -200,7 +206,7 @@ def _room(rows, max_runs):
     return None if max_runs is None else max_runs - len(rows)
 
 
-def _take_unseen(batch, seen, rows, max_runs):
+def _take_unseen(batch, seen, rows, max_runs, *, confirm_truncation=False):
     """Append unseen rows. Returns (oldest timestamp, truncated).
 
     Rows whose timestamp does not parse are kept but do not count toward the
@@ -212,20 +218,23 @@ def _take_unseen(batch, seen, rows, max_runs):
         ts = parse_timestamp(row.get("timestamp", ""))
         if ts != _EPOCH and (oldest is None or ts < oldest):
             oldest = ts
+        pid = str(row.get("prow_id", ""))
+        if confirm_truncation and (not pid or pid in seen):
+            continue
         if max_runs is not None and len(rows) >= max_runs:
             truncated = True
             break
-        pid = str(row.get("prow_id", ""))
         if pid and pid not in seen:
             seen.add(pid)
             rows.append(row)
-            if max_runs is not None and len(rows) >= max_runs:
+            if not confirm_truncation and max_runs is not None and len(rows) >= max_runs:
                 truncated = True
                 break
     return oldest, truncated
 
 
-def _fetch_timestamp_ties(release, variants, since, oldest, upper, max_runs, seen, rows, page_size):
+def _fetch_timestamp_ties(release, variants, since, oldest, upper, max_runs, seen, rows, page_size,
+                          *, confirm_truncation=False):
     """Fetch runs that share `oldest` and did not fit on the page that ended there.
 
     Sippy has no offset, so `timestamp < oldest` alone would drop the rest of
@@ -242,14 +251,13 @@ def _fetch_timestamp_ties(release, variants, since, oldest, upper, max_runs, see
         lower = since
     tie_filter = build_sippy_filter(variants, lower, upper)
     room = _room(rows, max_runs)
-    if room is not None and room <= 0:
+    if room is not None and room <= 0 and not confirm_truncation:
         return True
     already = sum(1 for row in rows if parse_timestamp(row.get("timestamp", "")) == oldest)
     if room is not None:
-        batch = fetch_runs(release, tie_filter, room + already)
-        if not batch:
-            return False
-        _oldest, truncated = _take_unseen(batch, seen, rows, max_runs)
+        batch = fetch_runs(release, tie_filter, room + already + int(confirm_truncation))
+        _oldest, truncated = _take_unseen(batch, seen, rows, max_runs,
+                                          confirm_truncation=confirm_truncation)
         return truncated
 
     limit = page_size + already
@@ -264,27 +272,32 @@ def _fetch_timestamp_ties(release, variants, since, oldest, upper, max_runs, see
         limit *= 2
 
 
-def fetch_runs_in_window(release, variants, since, page_size=PAGE_SIZE, max_runs=None, progress=None):
+def fetch_runs_in_window(release, variants, since, page_size=PAGE_SIZE, max_runs=None, progress=None,
+                         until=None, *, partial_rows=None, confirm_truncation=False):
     """Page Sippy newest-first until the window start or a short page.
 
     max_runs=None scans the whole window. `progress`, when set, is called
     with (runs so far, oldest timestamp so far) after each page. Rows are
-    deduped by prow_id. Returns (rows, truncated).
+    deduped by prow_id. `until` is an optional exclusive upper bound.
+    Returns (rows, truncated). A caller-provided empty `partial_rows` list
+    receives rows as they arrive, even if a later request raises. With
+    `confirm_truncation`, reads can look one unseen run beyond the quota to
+    distinguish a full window from truncation without retaining that run.
     """
     seen = set()
-    rows = []
-    until = None
+    rows = [] if partial_rows is None else partial_rows
     truncated = False
     while True:
         room = _room(rows, max_runs)
-        if room is not None and room <= 0:
+        if room is not None and room <= 0 and not confirm_truncation:
             truncated = True
             break
-        request_limit = page_size if room is None else min(page_size, room)
+        request_limit = page_size if room is None else min(page_size, room + int(confirm_truncation))
         batch = fetch_runs(release, build_sippy_filter(variants, since, until), request_limit)
         if not batch:
             break
-        oldest, truncated = _take_unseen(batch, seen, rows, max_runs)
+        oldest, truncated = _take_unseen(batch, seen, rows, max_runs,
+                                         confirm_truncation=confirm_truncation)
         if progress:
             progress(len(rows), oldest)
         if truncated or len(batch) < request_limit:
@@ -295,11 +308,21 @@ def fetch_runs_in_window(release, variants, since, page_size=PAGE_SIZE, max_runs
             break
         newer = [ts for ts in (parse_timestamp(row.get("timestamp", "")) for row in batch) if ts > oldest]
         upper = min(newer) if newer else until
-        if _fetch_timestamp_ties(release, variants, since, oldest, upper, max_runs, seen, rows, page_size):
+        if _fetch_timestamp_ties(release, variants, since, oldest, upper, max_runs, seen, rows, page_size,
+                                 confirm_truncation=confirm_truncation):
             truncated = True
             break
         until = oldest
     return rows, truncated
+
+
+def variant_overrides(variants):
+    """Expand comma-separated alternatives into bounded sets of variant overrides."""
+    alternatives = {key: value.split(",") for key, value in variants.items() if "," in value}
+    count = math.prod(map(len, alternatives.values()))
+    if count > MAX_VARIANT_COMBOS:
+        raise SippyError("%d variant combinations exceeds limit of %d" % (count, MAX_VARIANT_COMBOS))
+    return [dict(zip(alternatives, values)) for values in itertools.product(*alternatives.values())]
 
 
 def collect_runs(release, variants, since, max_runs=None, progress=None):
@@ -308,14 +331,9 @@ def collect_runs(release, variants, since, max_runs=None, progress=None):
     Sippy matches one value per filter, so multi-value variants are queried
     separately, merged, deduped, and sorted newest-first.
     """
-    multi_keys = [(key, value.split(",")) for key, value in variants.items() if "," in value]
-    if not multi_keys:
+    combos = variant_overrides(variants)
+    if combos == [{}]:
         return fetch_runs_in_window(release, variants, since, max_runs=max_runs, progress=progress)
-
-    keys = [key for key, _values in multi_keys]
-    combos = [dict(zip(keys, combo)) for combo in itertools.product(*[v for _k, v in multi_keys])]
-    if len(combos) > MAX_VARIANT_COMBOS:
-        raise SippyError("%d variant combinations exceeds limit of %d" % (len(combos), MAX_VARIANT_COMBOS))
 
     seen = set()
     rows = []
@@ -345,7 +363,7 @@ def collect_runs(release, variants, since, max_runs=None, progress=None):
     return rows, truncated
 
 
-def _fetch_disruption_batch(prow_ids):
+def fetch_disruption_batch(prow_ids, *, follow_redirects=True):
     """Query one batch of prow IDs. Returns the raw rows list; raises SippyError.
 
     The backend_name query param is a substring filter and is intentionally
@@ -355,16 +373,20 @@ def _fetch_disruption_batch(prow_ids):
     """
     params = {"job_run_names": ",".join(str(pid) for pid in prow_ids)}
     url = "%s?%s" % (SIPPY_DISRUPTION_URL, urllib.parse.urlencode(params, safe=","))
-    return _rows(_get_json(url, "Sippy disruption API"), "Sippy disruption API")
+    return _rows(_get_json(url, "Sippy disruption API", follow_redirects=follow_redirects),
+                 "Sippy disruption API")
 
 
 class _WaitBudget:
     """Seconds left to sleep on rate limits during one disruption fetch."""
 
-    def __init__(self, seconds, sleep):
-        """Track the seconds left to spend waiting on rate limits."""
+    def __init__(self, seconds, sleep, fetch_batch, on_rate_limit):
+        """Track the wait allowance and the transport used for each attempt."""
         self.remaining = max(0.0, float(seconds))
         self.sleep = sleep
+        self.fetch_batch = fetch_batch
+        self.on_rate_limit = on_rate_limit
+        self.rate_limited = False
 
 
 def _rate_limit_delay(error, attempt, budget):
@@ -387,9 +409,9 @@ def _fetch_batch_rows(prow_ids, budget, failed):
     fail are appended to `failed`, and the rows that did arrive are returned.
     """
     attempt = 0
-    while True:
+    while not budget.rate_limited:
         try:
-            return _fetch_disruption_batch(prow_ids)
+            return budget.fetch_batch(prow_ids)
         except SippyError as e:
             if e.status in _SPLIT_STATUSES and len(prow_ids) > 1:
                 half = len(prow_ids) // 2
@@ -399,13 +421,17 @@ def _fetch_batch_rows(prow_ids, budget, failed):
             if delay is None:
                 print("Warning: could not fetch disruption data for %d run(s): %s" % (len(prow_ids), e),
                       file=sys.stderr)
-                failed.extend(prow_ids)
-                return []
+                if budget.on_rate_limit is not None and e.status == 429:
+                    budget.rate_limited = True
+                    budget.on_rate_limit()
+                break
             print("  Sippy disruption API rate limit (HTTP 429); retrying in %ds (%ds of wait budget left)"
                   % (delay, budget.remaining), file=sys.stderr)
             budget.sleep(delay)
             budget.remaining -= delay
             attempt += 1
+    failed.extend(prow_ids)
+    return []
 
 
 def _seconds(value):
@@ -461,7 +487,8 @@ def _save_cache(path, cache):
 
 
 def fetch_disruption_data_with_failures(prow_ids, cache_path=None, progress=None,
-                                        max_wait=RATE_LIMIT_MAX_WAIT, sleep=time.sleep):
+                                        max_wait=RATE_LIMIT_MAX_WAIT, sleep=time.sleep, fetch_batch=None,
+                                        on_rate_limit=None):
     """Like fetch_disruption_data, but also return the IDs the API failed for.
 
     Returns (lookup, failed). `failed` lists the prow IDs whose batch still
@@ -469,7 +496,10 @@ def fetch_disruption_data_with_failures(prow_ids, cache_path=None, progress=None
     not in `lookup`, but they are not known to lack data either. An HTTP 429
     is retried with backoff, honoring Retry-After or a rate-limit reset
     header when present, while the total sleep stays within `max_wait`
-    seconds. `sleep` is injectable for tests. With `cache_path`, the cache is
+    seconds. `sleep` and `fetch_batch` are injectable for callers that also
+    enforce a deadline or request allowance. If supplied, `on_rate_limit`
+    is called once and pending batches are skipped when the wait allowance
+    cannot cover a retry. With `cache_path`, the cache is
     rewritten after every batch that returned rows, so a run that stops
     early or loses batches keeps what it fetched and a rerun asks only for
     the rest.
@@ -480,7 +510,7 @@ def fetch_disruption_data_with_failures(prow_ids, cache_path=None, progress=None
     cache = _load_cache(cache_path)
     lookup = {pid: cache[pid] for pid in ids if cache.get(pid)}
     missing = [pid for pid in ids if pid not in lookup]
-    budget = _WaitBudget(max_wait, sleep)
+    budget = _WaitBudget(max_wait, sleep, fetch_batch or fetch_disruption_batch, on_rate_limit)
     failed = []
     cache_writable = bool(cache_path)
     for start in range(0, len(missing), DISRUPTION_BATCH_SIZE):

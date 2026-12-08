@@ -6,6 +6,9 @@ Skills for investigating disruption in OpenShift CI: when disruption on a series
 
 Start with **`investigate-disruption`**. It picks a workflow for the question and runs the other skills in order, stopping between them so you can steer. Each skill also works on its own.
 
+Pass `--unattended` for a W3 investigation driven by a scan episode and caller-supplied budgets.
+The [unattended contract](skills/investigate-disruption/references/unattended.md) describes the handoff, CLI, and result schema.
+
 | Skill | Answers |
 |---|---|
 | [`investigate-disruption`](skills/investigate-disruption/SKILL.md) | Entry point: chooses the workflow, runs the skills with checkpoints, and writes the report with a verdict |
