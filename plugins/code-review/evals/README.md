@@ -23,3 +23,5 @@ seeded PR comment.
 | case-012 | Suggestion — architecture |
 | case-013 | Required change — security |
 | case-014 | CodeRabbit — logic bug |
+
+> Note: These evals are selected and executed on pull requests by the manifest-driven eval-runner (see the repository-root evals.yaml).
