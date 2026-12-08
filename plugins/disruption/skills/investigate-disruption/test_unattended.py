@@ -494,8 +494,12 @@ def test_jira_timeout_preserves_historical_baseline(episode, sources, monkeypatc
     assert saved["jira_finalization"]["baseline"]["verdict"] == "within historical range"
 
 
-@pytest.mark.parametrize("bad_timeline", [None, {"items": {}}, [None],
-    [{"from": "2026-05-10T00:00:00Z", "locator": {"keys": []}}]])
+@pytest.mark.parametrize("bad_timeline", [
+    None, {"items": {}}, [None],
+    [{"from": "2026-05-10T00:00:00Z", "locator": {"keys": []}}],
+    [item("Disruption", 1, 2, {"backend-disruption-name": BACKEND}, "EOF"),
+     dict(item("CloudMetrics", 1, 2, {}, "fixture warning"), to=timestamp(2).removesuffix("Z"))],
+])
 def test_malformed_timeline_excludes_only_its_run(episode, stages, sources, monkeypatch, tmp_path, bad_timeline):
     process_run = stages.download.process_run
 
@@ -797,7 +801,7 @@ def test_repository_alias_grounds_only_its_job_and_component(stages, monkeypatch
         assert jira["demonstrated"][0]["accounts_for_change"] is grounded
 
 
-@pytest.mark.parametrize("failure", ["deadline", "malformed"])
+@pytest.mark.parametrize("failure", ["deadline", "malformed", "invalid-title"])
 def test_suspect_lookup_keeps_completed_job(stages, monkeypatch, tmp_path, failure):
     jobs = ("job-a", "job-b", "job-c")
     cohorts = {side: [{"job": job, "prow_id": str(offset + i), "target_payload": payload}
@@ -817,9 +821,12 @@ def test_suspect_lookup_keeps_completed_job(stages, monkeypatch, tmp_path, failu
             if failure == "deadline":
                 budget.deadline = 0
                 budget.expire()
-            return load_changelog(before, after, arch=arch, fetch=lambda url: [None])
+            if failure == "malformed":
+                return load_changelog(before, after, arch=arch, fetch=lambda url: [None])
+            return {"changeLogJson": {"updatedImages": [{"name": "etcd", "commits": [
+                {"subject": 42, "pullURL": "https://github.com/example/fixture-etcd/pull/1"}]}]}}, None
         if len(calls) == 3:
-            assert failure == "malformed", "changelog read attempted after deadline"
+            assert failure != "deadline", "changelog read attempted after deadline"
             return {"changeLogJson": {"updatedImages": []}}, None
         return {"changeLogJson": {"updatedImages": [{"name": "ovn-kubernetes",
                  "commits": [{"subject": "fixture change", "pullURL": pr_url}]}]}}, None
@@ -837,7 +844,8 @@ def test_suspect_lookup_keeps_completed_job(stages, monkeypatch, tmp_path, failu
     else:
         assert calls == [(OLD, NEW)] * 3
         assert not budget.reasons
-        assert errors == ["change suspects for job-b: unexpected changelog response"]
+        detail = "response" if failure == "malformed" else "commit subject"
+        assert errors == ["change suspects for job-b: unexpected changelog " + detail]
 
 
 def test_schema_rejects_negative_counts_and_invalid_formats(episode, sources, tmp_path):

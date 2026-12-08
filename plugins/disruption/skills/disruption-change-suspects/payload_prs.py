@@ -126,7 +126,10 @@ def components(data, only=None):
             continue
         prs = []
         for commit in _changelog_items(image, "commits"):
-            prs.append({"title": commit.get("subject", ""), "url": commit.get("pullURL", ""),
+            title = commit.get("subject", "")
+            if title is not None and not isinstance(title, str):
+                raise ChangelogError("unexpected changelog commit subject")
+            prs.append({"title": title, "url": commit.get("pullURL", ""),
                         "number": commit.get("pullID"), "issues": sorted(_changelog_object(commit, "issues"))})
         result.append({"component": name, "repo": repo, "compare_url": image.get("fullChangeLog", ""), "prs": prs})
     result.sort(key=lambda c: c["component"])

@@ -38,7 +38,7 @@ import os
 import re
 import sys
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 # disruption_common is in the disruption plugin's scripts/ directory: two levels
 # up when the whole plugin is installed (Claude Code), and inside each skill's
@@ -60,7 +60,7 @@ else:
     sys.exit("Error: disruption_common library not found. Install the whole disruption plugin; "
              "the library is its scripts/disruption_common. Looked in: %s" % ", ".join(_LIB_PARENTS))
 
-from disruption_common.intervals import backend_matches_filter, load_items  # noqa: E402
+from disruption_common.intervals import backend_matches_filter, load_items, parse_ts  # noqa: E402
 from disruption_common.payloads import extract_payloads, payload_tag, payloads_from_clusterversion  # noqa: E402
 from disruption_common.series import expand_backend_selectors  # noqa: E402
 
@@ -83,11 +83,6 @@ def classify_backend(name):
 # ---------------------------------------------------------------------------
 # Timestamp helpers
 # ---------------------------------------------------------------------------
-
-def parse_ts(ts_str):
-    """Parse an ISO timestamp string to datetime."""
-    return datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-
 
 def fmt_ts(dt):
     """Format datetime back to a short timestamp."""
