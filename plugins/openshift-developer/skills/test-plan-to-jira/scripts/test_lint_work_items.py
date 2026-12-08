@@ -59,6 +59,7 @@ class AcceptedSummaries(unittest.TestCase):
         "Add bootc 4.22 → 5.2 upgrade scenarios for RHEL 9.10 and 10.4",
         "Add RPM 4.22 → 5.2 upgrade release scenario on RHEL 9.10",
         "Test greenboot rollback from 5.2 to 4.22 on bootc",
+        "Add greenboot rollback tests for OCPSTRAT-3967 on bootc",
     ]
 
     def test_accepted(self):
@@ -77,6 +78,8 @@ class RejectedSummaries(unittest.TestCase):
         "Deployment/topology test coverage — openshift/microshift": "category-heading",
         "Implement test plan for OCPSTRAT-3967": "whole-plan",
         "Add e2e tests": "bare-test-verb",
+        "Tests for OCPSTRAT-3967": "whole-plan",
+        "Add e2e tests for OCPSTRAT-3967": "whole-plan",
     }
 
     def test_rejected_patterns(self):
@@ -134,6 +137,25 @@ class FieldChecks(unittest.TestCase):
         findings = lint.lint_item(draft(description="Some text without sections."))
         self.assertTrue({"description-criteria", "description-source"} <= rules(findings))
 
+    def test_list_fields_must_be_string_lists(self):
+        for field in ("acceptance_criteria", "target_paths", "plan_refs"):
+            for bad in ("Tests are written", 5, [1, 2]):
+                with self.subTest(field=field, value=bad):
+                    findings = lint.lint_item(draft(**{field: bad}))
+                    self.assertIn(f"{field.replace('_', '-')}-type", rules(findings))
+
+    def test_tautological_criterion_in_description(self):
+        description = DESCRIPTION.replace(
+            "- checkVersionCompatibility(5.2, 4.22) returns nil",
+            "- checkVersionCompatibility(5.2, 4.22) returns nil\n- Tests are written",
+        )
+        findings = lint.lint_item(draft(description=description))
+        self.assertIn("description-criterion-tautological", rules(findings))
+
+    def test_description_criteria_reads_only_its_section(self):
+        text = "## Scope\n- Tests are written\n## Acceptance criteria\n- A returns nil\n1. B errors\n## Source\n- x"
+        self.assertEqual(lint.description_criteria(text), ["A returns nil", "B errors"])
+
     def test_bad_slug(self):
         self.assertIn("slug", rules(lint.lint_item(draft(slug="Skew Unit Tests"))))
 
@@ -172,6 +194,17 @@ class Cli(unittest.TestCase):
         self.assertFalse(json.loads(out)["ok"])
         self.assertEqual(self.run_cli("not json")[0], 2)
         self.assertEqual(self.run_cli({"not": "a list"})[0], 2)
+
+    def test_undecodable_file_is_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "drafts.json")
+            path.write_bytes(b"\xff\xfe[")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(lint.main([str(path)]), 2)
+
+    def test_cross_item_check_tolerates_bad_types(self):
+        report = lint.lint_items([draft(acceptance_criteria=5), draft(slug="other", acceptance_criteria="x")])
+        self.assertFalse(report["ok"])
 
 
 if __name__ == "__main__":
