@@ -6,13 +6,12 @@ diagnostic it prints has credential-like values removed before it is shown.
 import json
 import os
 import re
-import signal
 import subprocess
-from contextvars import ContextVar
+
+from .process import run_in_process_group
 
 GCS_BUCKET = "test-platform-results-public"
 GCLOUD_TIMEOUT_SECONDS = 120
-process_runner = ContextVar("gcloud_process_runner", default=None)
 
 # Values that look like credentials. The reauthentication message gcloud prints
 # for an expired login does not match these and is kept.
@@ -68,23 +67,6 @@ def _failure_detail(result, command_name):
     return "%s exited %s" % (command_name, result.returncode)
 
 
-def run_in_process_group(args, *, capture_output, text, timeout=None, env=None, input=None):
-    """Run a POSIX child and cancel its process group on error or interruption."""
-    with subprocess.Popen(args, start_new_session=True, env=env, text=text,
-                          stdin=subprocess.PIPE if input is not None else None,
-                          stdout=subprocess.PIPE if capture_output else None,
-                          stderr=subprocess.PIPE if capture_output else None) as process:
-        try:
-            stdout, stderr = process.communicate(input, timeout=timeout)
-        except BaseException:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            raise
-        return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
-
-
 def run_gcloud(args, timeout=GCLOUD_TIMEOUT_SECONDS):
     """Run gcloud anonymously.
 
@@ -94,7 +76,7 @@ def run_gcloud(args, timeout=GCLOUD_TIMEOUT_SECONDS):
     """
     command_name = " ".join(args[:3]) if len(args) >= 3 else "gcloud"
     try:
-        run = process_runner.get() or subprocess.run
+        run = run_in_process_group if os.name == "posix" else subprocess.run
         result = run(
             args,
             capture_output=True,

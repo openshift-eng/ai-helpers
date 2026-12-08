@@ -363,7 +363,7 @@ def collect_runs(release, variants, since, max_runs=None, progress=None):
     return rows, truncated
 
 
-def _fetch_disruption_batch(prow_ids, *, follow_redirects=True):
+def fetch_disruption_batch(prow_ids, *, follow_redirects=True):
     """Query one batch of prow IDs. Returns the raw rows list; raises SippyError.
 
     The backend_name query param is a substring filter and is intentionally
@@ -373,9 +373,8 @@ def _fetch_disruption_batch(prow_ids, *, follow_redirects=True):
     """
     params = {"job_run_names": ",".join(str(pid) for pid in prow_ids)}
     url = "%s?%s" % (SIPPY_DISRUPTION_URL, urllib.parse.urlencode(params, safe=","))
-    data = (_get_json(url, "Sippy disruption API") if follow_redirects else
-            _get_json(url, "Sippy disruption API", follow_redirects=False))
-    return _rows(data, "Sippy disruption API")
+    return _rows(_get_json(url, "Sippy disruption API", follow_redirects=follow_redirects),
+                 "Sippy disruption API")
 
 
 class _WaitBudget:
@@ -511,7 +510,7 @@ def fetch_disruption_data_with_failures(prow_ids, cache_path=None, progress=None
     cache = _load_cache(cache_path)
     lookup = {pid: cache[pid] for pid in ids if cache.get(pid)}
     missing = [pid for pid in ids if pid not in lookup]
-    budget = _WaitBudget(max_wait, sleep, fetch_batch or _fetch_disruption_batch, on_rate_limit)
+    budget = _WaitBudget(max_wait, sleep, fetch_batch or fetch_disruption_batch, on_rate_limit)
     failed = []
     cache_writable = bool(cache_path)
     for start in range(0, len(missing), DISRUPTION_BATCH_SIZE):

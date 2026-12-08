@@ -108,7 +108,7 @@ def test_fetch_disruption_data_cache_skips_known_runs_and_empty_results(tmp_path
     cache.parent.mkdir()
     cache.write_text(json.dumps({"1": [{"backend_name": "x", "disruption_seconds": 3}]}))
     api = {"rows": [{"backend_name": "x", "disruption_seconds": 5, "job_run_name": "2"}]}
-    with patch.object(sippy, "_fetch_disruption_batch", return_value=api["rows"]) as batch:
+    with patch.object(sippy, "fetch_disruption_batch", return_value=api["rows"]) as batch:
         result = fetch_disruption_data(["1", "2", "3"], cache_path=str(cache))
     batch.assert_called_once_with(["2", "3"])
     assert result["1"][0]["disruption_seconds"] == 3
@@ -400,7 +400,7 @@ def test_non_utf8_body_reaches_the_sippy_error_path():
 def test_cache_write_failure_is_a_warning(tmp_path, capsys):
     cache = tmp_path / "cache" / "disruption.json"
     api = [{"backend_name": "x", "disruption_seconds": 5, "job_run_name": "2"}]
-    with patch.object(sippy, "_fetch_disruption_batch", return_value=api), \
+    with patch.object(sippy, "fetch_disruption_batch", return_value=api), \
             patch.object(sippy, "write_json_atomic", side_effect=PermissionError("read-only")):
         result = fetch_disruption_data(["2"], cache_path=str(cache))
     assert result["2"][0]["disruption_seconds"] == 5
@@ -550,7 +550,7 @@ def test_rate_limit_is_retried_with_backoff_and_then_succeeds(capsys):
             raise SippyError("HTTP 429 from Sippy disruption API", status=429)
         return outcome
 
-    with patch.object(sippy, "_fetch_disruption_batch", side_effect=fake_batch):
+    with patch.object(sippy, "fetch_disruption_batch", side_effect=fake_batch):
         lookup, failed = fetch_disruption_data_with_failures(["1"], max_wait=100, sleep=sleeper)
     assert lookup["1"][0]["disruption_seconds"] == 5
     assert failed == []
@@ -588,7 +588,7 @@ def test_rate_limit_gives_up_within_the_wait_budget_and_reports_failed_ids(capsy
 
 def test_retry_after_longer_than_the_budget_is_not_slept():
     sleeper = _Sleeper()
-    with patch.object(sippy, "_fetch_disruption_batch",
+    with patch.object(sippy, "fetch_disruption_batch",
                       side_effect=SippyError("HTTP 429", status=429, retry_after=3600)):
         _lookup, failed = fetch_disruption_data_with_failures(["1"], max_wait=90, sleep=sleeper)
     assert sleeper.delays == []
@@ -598,7 +598,7 @@ def test_retry_after_longer_than_the_budget_is_not_slept():
 def test_wait_budget_is_shared_across_batches(monkeypatch):
     monkeypatch.setattr(sippy, "DISRUPTION_BATCH_SIZE", 1)
     sleeper = _Sleeper()
-    with patch.object(sippy, "_fetch_disruption_batch", side_effect=SippyError("HTTP 429", status=429)):
+    with patch.object(sippy, "fetch_disruption_batch", side_effect=SippyError("HTTP 429", status=429)):
         _lookup, failed = fetch_disruption_data_with_failures(["1", "2", "3"], max_wait=20, sleep=sleeper)
     assert failed == ["1", "2", "3"]
     assert sum(sleeper.delays) == 20
@@ -606,7 +606,7 @@ def test_wait_budget_is_shared_across_batches(monkeypatch):
 
 def test_other_http_errors_are_not_retried():
     sleeper = _Sleeper()
-    with patch.object(sippy, "_fetch_disruption_batch", side_effect=SippyError("HTTP 500", status=500)) as batch:
+    with patch.object(sippy, "fetch_disruption_batch", side_effect=SippyError("HTTP 500", status=500)) as batch:
         _lookup, failed = fetch_disruption_data_with_failures(["1"], sleep=sleeper)
     assert batch.call_count == 1 and sleeper.delays == [] and failed == ["1"]
 
@@ -617,7 +617,7 @@ def test_oversized_request_is_split_in_half():
             raise SippyError("HTTP 414", status=414)
         return _rows_for(ids)
 
-    with patch.object(sippy, "_fetch_disruption_batch", side_effect=fake_batch) as batch:
+    with patch.object(sippy, "fetch_disruption_batch", side_effect=fake_batch) as batch:
         lookup, failed = fetch_disruption_data_with_failures(["1", "2", "3", "4"])
     assert sorted(lookup) == ["1", "2", "3", "4"] and failed == []
     assert [call[0][0] for call in batch.call_args_list] == [["1", "2", "3", "4"], ["1", "2"], ["3", "4"]]
@@ -639,7 +639,7 @@ def test_cache_is_written_after_each_batch_so_a_rerun_fetches_only_what_failed(t
         return _rows_for(ids)
 
     with patch.object(sippy, "write_json_atomic", side_effect=recording_write), \
-            patch.object(sippy, "_fetch_disruption_batch", side_effect=first_run):
+            patch.object(sippy, "fetch_disruption_batch", side_effect=first_run):
         lookup, failed = fetch_disruption_data_with_failures(
             ["1", "2", "3", "4", "5"], cache_path=str(cache), max_wait=0)
     assert failed == ["3", "4"]
@@ -648,7 +648,7 @@ def test_cache_is_written_after_each_batch_so_a_rerun_fetches_only_what_failed(t
     assert set(json.loads(cache.read_text())) == {"1", "2", "5"}
     assert not [p for p in os.listdir(tmp_path) if p.endswith(".tmp")]
 
-    with patch.object(sippy, "_fetch_disruption_batch", side_effect=_rows_for) as batch:
+    with patch.object(sippy, "fetch_disruption_batch", side_effect=_rows_for) as batch:
         lookup, failed = fetch_disruption_data_with_failures(
             ["1", "2", "3", "4", "5"], cache_path=str(cache))
     batch.assert_called_once_with(["3", "4"])
@@ -656,7 +656,7 @@ def test_cache_is_written_after_each_batch_so_a_rerun_fetches_only_what_failed(t
 
 
 def test_fetch_disruption_data_keeps_its_dict_contract_when_batches_fail():
-    with patch.object(sippy, "_fetch_disruption_batch", side_effect=SippyError("HTTP 429", status=429)):
+    with patch.object(sippy, "fetch_disruption_batch", side_effect=SippyError("HTTP 429", status=429)):
         assert fetch_disruption_data(["1"], max_wait=0) == {}
 
 

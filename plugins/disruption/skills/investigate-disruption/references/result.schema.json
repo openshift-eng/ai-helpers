@@ -155,10 +155,14 @@
         "additionalProperties": false,
         "required": ["baseline", "lookback", "percentile", "delta_seconds"],
         "properties": {
-          "baseline": { "enum": ["prev_ga", "14d"] },
-          "lookback": { "enum": [3, 7] },
+          "baseline": { "enum": ["prev_ga", "days_ago", "14d"] },
+          "lookback": { "type": "integer", "minimum": 1 },
           "percentile": { "enum": ["P50", "P75", "P95"] },
-          "delta_seconds": { "type": "number" }
+          "delta_seconds": { "type": "number" },
+          "rule": { "type": "string", "minLength": 1 },
+          "threshold_seconds": { "type": "number", "minimum": 0 },
+          "hold_reports": { "type": "integer", "minimum": 1 },
+          "placeholder": { "type": "boolean" }
         }
       }
     },

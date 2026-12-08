@@ -186,7 +186,7 @@ def test_resolve_payload_run_ref_downloads_anonymously():
         return result
 
     with tempfile.TemporaryDirectory() as tmp:
-        with patch("subprocess.run", side_effect=run):
+        with patch("disruption_common.gcs.run_in_process_group", side_effect=run):
             label, info = resolve_payload("periodic-ci-x-e2e-gcp-ovn-upgrade:2119937168964063232", tmp)
         assert os.path.isfile(os.path.join(tmp, "2119937168964063232", "gather", "releaseinfo.json"))
     assert label == "2119937168964063232"

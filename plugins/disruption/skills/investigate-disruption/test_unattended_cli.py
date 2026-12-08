@@ -6,13 +6,15 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from test_unattended import (
     BACKEND, JOB, NEW, OLD, SIGNAL, SYNTHETIC_JIRA_LINK, SYNTHETIC_TRT_KEY,
-    assessment_rows, episode, item, timestamp, validate,
+    assessment_rows, episode, item, scan_series, timestamp, validate,
 )
 
 CLI = Path(__file__).with_name("unattended.py").resolve()
@@ -108,6 +110,12 @@ if Path(sys.argv[0]).name == "jira-read":
     assert request["queries"] and all(q["tool"] == "searchJiraIssuesUsingJql" for q in request["queries"])
     if mode == "jira-timeout":
         block_with_child()
+    if mode.startswith("jira-bad-"):
+        print("fixture raw adapter stderr", file=sys.stderr)
+        if mode == "jira-bad-exit":
+            sys.exit(7)
+        print("fixture malformed stdout" if mode == "jira-bad-json" else '{"complete":true,"matches":[42]}')
+        sys.exit(0)
     if mode == "no-credentials":
         print(json.dumps({"complete": False, "matches": [], "reason": "credentials_unavailable"}))
     else:
@@ -118,7 +126,7 @@ if Path(sys.argv[0]).name == "jira-read":
         print(json.dumps({"complete": True, "matches": [
             {"key": data["jira_keys"]["demonstrated"], "classification": "demonstrated", "signal": signal_name,
              "evidence": "The fixture supplies a verified payload edge and repeated signature.",
-             "accounts_for_change": True},
+             "accounts_for_change": True, "suspect_url": data["pr"]},
             {"key": data["jira_keys"]["related"], "classification": "related", "evidence": "Shares the probe."},
         ]}))
 else:
@@ -248,6 +256,171 @@ def test_cli_returns_evidence_when_jira_credentials_are_unavailable(invoke_cli):
     assert result["known_issues"]["status"] == "unavailable" and "jira_link" not in result
     assert "Jira read credentials unavailable" in result["errors"]
     assert result["suspects"]
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("jira-bad-exit", "read-only Jira adapter exited 7"),
+    ("jira-bad-json", "read-only Jira adapter returned invalid JSON"),
+    ("jira-bad-fields", "each Jira match must be an object"),
+])
+def test_cli_adapter_failures_retain_evidence_without_raw_diagnostics(invoke_cli, mode, message):
+    result, directory = invoke_cli(mode, jira=True)
+    assert result["verdict"] == "partially explained" and result["suspects"]
+    assert result["known_issues"]["status"] == "unavailable"
+    assert result["errors"] == ["Jira read: " + message]
+    for name in ("result.json", "report.md"):
+        assert "fixture raw adapter stderr" not in (directory / name).read_text()
+        assert "fixture malformed stdout" not in (directory / name).read_text()
+
+
+@pytest.mark.parametrize("explicit_onset", [False, True])
+def test_documented_cli_accepts_serialized_sippy_series(invoke_cli, episode, scan_series, explicit_onset):
+    explicit = episode["onset_window"]
+    episode.clear()
+    episode.update(scan_series)
+    if explicit_onset:
+        episode.update(episode_id="fixture-series", onset_window=explicit)
+    result, _ = invoke_cli("go-series")
+    normalized = result["episode"]
+    assert normalized["BackendName"] == BACKEND and normalized["compare_release"] == "4.22"
+    assert normalized["within_historical_range"] is False
+    assert normalized.get("episode_id") == ("fixture-series" if explicit_onset else None)
+    assert normalized["matched_rules"] == result["percentile_deltas"]["scan"] == [
+        dict(baseline="prev_ga", lookback=5, percentile="P95", delta_seconds=6.2,
+             rule="fixture-prev-ga", threshold_seconds=3.0, hold_reports=2, placeholder=True),
+        dict(baseline="days_ago", lookback=2, percentile="P75", delta_seconds=2.1,
+             rule="fixture-days-ago", threshold_seconds=1.0, hold_reports=1),
+    ]
+    onset = explicit if explicit_onset else {"start": "2026-05-05T00:00:00Z", "end": "2026-05-10T00:00:00Z"}
+    assert result["windows"]["onset"] == onset
+    query = parse_qs(urlsplit(result["grafana_link"]).query)
+    assert query["var-lookback"] == ["5"]
+    start_ms = int(datetime.fromisoformat(onset["start"]).timestamp() * 1000)
+    end_ms = int(datetime.fromisoformat(onset["end"]).timestamp() * 1000)
+    assert int(query["from"][0]) == start_ms - int(timedelta(days=14).total_seconds() * 1000)
+    assert int(query["to"][0]) > end_ms
+
+
+def offline_finalizer(tmp_path):
+    """Invoke the real finalizer with transport and subprocess creation forbidden."""
+    startup = tmp_path / "finalize-startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(
+        "import socket, subprocess, urllib.request\n"
+        "def unexpected(*args, **kwargs):\n"
+        "    raise AssertionError('finalization attempted an external operation')\n"
+        "def audit(event, args):\n"
+        "    if event in ('socket.connect', 'subprocess.Popen', 'os.system'):\n"
+        "        unexpected()\n"
+        "import sys\n"
+        "sys.addaudithook(audit)\n"
+        "urllib.request.OpenerDirector.open = unexpected\n")
+
+    def run(output, matches, expected_exit=0):
+        env = dict(os.environ, PYTHONPATH=str(startup))
+        result = subprocess.run([sys.executable, str(CLI), "--finalize", str(output), "--jira-matches", str(matches)],
+                                env=env, capture_output=True, text=True, timeout=10)
+        assert result.returncode == expected_exit, result.stderr
+        if expected_exit:
+            assert result.stdout == "" and "Traceback" not in result.stderr
+        else:
+            assert result.stdout.strip() == str(output / "result.json")
+        return result
+
+    return run
+
+
+def test_cli_finalizes_local_matches_repeatably_without_external_reads(invoke_cli, tmp_path):
+    first, directory = invoke_cli("skipped-jira", max_runs=9)
+    assert first["known_issues"]["status"] == "unavailable" and first["verdict"] == "partially explained"
+    assert "jira_link" not in first and first["budget"]["exhausted"] == ["run_limit"]
+    request = json.loads((directory / "jira-queries.json").read_text())
+    candidate, = request["change_candidates"]
+    assert candidate["job"] == JOB and candidate["component"] == "networking"
+    finalize = offline_finalizer(tmp_path)
+    matches = tmp_path / "matches.json"
+    raw_evidence = "fixture raw Jira text"
+    match = dict(key=SYNTHETIC_TRT_KEY, classification="demonstrated", signal=SIGNAL, job=JOB,
+                 evidence=raw_evidence, accounts_for_change=True)
+    outputs = [directory / name for name in ("result.json", "report.md", "jira-queries.json", "investigation.json")]
+    original = [path.read_bytes() for path in outputs]
+
+    matches.write_text(json.dumps(dict(complete=True, matches=[match])))
+    finalize(directory, matches)
+    ungrounded = json.loads(outputs[0].read_text())
+    assert ungrounded["verdict"] == "partially explained"
+    assert ungrounded["known_issues"]["demonstrated"][0]["accounts_for_change"] is False
+    unrelated_url = "https://github.com/example/fixture-ovn/pull/1"
+    match["suspect_url"] = unrelated_url
+    matches.write_text(json.dumps(dict(complete=True, matches=[match])))
+    finalize(directory, matches)
+    ungrounded = json.loads(outputs[0].read_text())
+    assert ungrounded["verdict"] == "partially explained"
+    assert ungrounded["known_issues"]["demonstrated"][0]["accounts_for_change"] is False
+    match["suspect_url"] = candidate["url"]
+    matches.write_text(json.dumps(dict(complete=True, matches=[match])))
+    finalize(directory, matches)
+    explained = json.loads(outputs[0].read_text())
+    validate(explained)
+    assert explained["verdict"] == "explained" and explained["jira_link"] == SYNTHETIC_JIRA_LINK
+    assert explained["summary"].endswith("The investigation reached a budget limit.")
+    assert "**Verdict** explained" in outputs[1].read_text()
+    assert explained["summary"] in outputs[1].read_text()
+    jira_fields = {"known_issues", "jira_link", "summary", "verdict", "errors"}
+    assert all(explained[key] == first[key] for key in first if key not in jira_fields)
+    finalized = [path.read_bytes() for path in outputs]
+    assert finalized[2:] == original[2:]
+    assert all(raw_evidence.encode() not in contents for contents in finalized)
+    finalize(directory, matches)
+    assert [path.read_bytes() for path in outputs] == finalized
+
+    matches.write_text(json.dumps(dict(complete=False, matches=[], reason="service_unavailable")))
+    finalize(directory, matches)
+    reset = json.loads(outputs[0].read_text())
+    assert reset["verdict"] == first["verdict"] and reset["summary"] == first["summary"]
+    assert reset["budget"] == first["budget"] and "jira_link" not in reset
+    assert reset["errors"] == first["errors"] + ["Jira read service unavailable"]
+
+
+def test_cli_finalization_rejects_invalid_matches_and_state_without_mutation(invoke_cli, tmp_path):
+    _, directory = invoke_cli("skipped-jira")
+    finalize = offline_finalizer(tmp_path)
+    matches = tmp_path / "matches.json"
+    outputs = [directory / name for name in ("result.json", "report.md", "jira-queries.json", "investigation.json")]
+    original = [path.read_bytes() for path in outputs]
+    for malformed in ("{ broken", '{"complete": true, "matches": [null]}',
+                      '{"complete":false,"matches":[],"reason":[]}',
+                      json.dumps({"complete": True, "matches": [
+                          {"key": SYNTHETIC_TRT_KEY, "classification": "related", "accounts_for_change": "true"}]})):
+        matches.write_text(malformed)
+        finalize(directory, matches, expected_exit=2)
+        assert [path.read_bytes() for path in outputs] == original
+    matches.write_text('{"complete": true, "matches": []}')
+    for index, field, invalid in ((0, "budget", []), (2, "mechanisms", {}), (3, "notes", [{}]),
+                                  (3, "cohorts", {})):
+        data = json.loads(original[index])
+        data[field] = invalid
+        outputs[index].write_text(json.dumps(data))
+        before = [path.read_bytes() for path in outputs]
+        finalize(directory, matches, expected_exit=2)
+        assert [path.read_bytes() for path in outputs] == before
+        outputs[index].write_bytes(original[index])
+
+
+def test_cli_rejects_unrepresentable_series_lookback(invoke_cli, episode, scan_series, tmp_path):
+    scan_series["matched_rules"][1]["lookback_days"] = 10**12
+    episode.clear()
+    episode.update(scan_series)
+    process = invoke_cli("unrepresentable", expected_exit=2)
+    assert "lookback_days cannot be represented" in process.stderr and "Traceback" not in process.stderr
+    assert not (tmp_path / "unrepresentable").exists() and not (tmp_path / "http.jsonl").exists()
+
+
+def test_cli_reports_local_output_write_failure(invoke_cli, tmp_path):
+    (tmp_path / "blocked-output").write_text("fixture file")
+    process = invoke_cli("blocked-output", expected_exit=1)
+    assert "Cannot write investigation output" in process.stderr and "Traceback" not in process.stderr
+    assert not (tmp_path / "http.jsonl").exists()
 
 
 @pytest.mark.parametrize("platform,network,expected_ids", [

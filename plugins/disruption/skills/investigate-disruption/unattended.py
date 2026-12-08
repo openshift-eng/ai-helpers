@@ -5,9 +5,11 @@ import argparse
 import importlib
 import json
 import math
+import os
 import re
 import signal
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,13 +25,17 @@ for library in (HERE / "scripts", HERE.parent.parent / "scripts"):
         break
 
 from disruption_common import gcs, known_issues, payloads, sippy, state  # noqa: E402
+from disruption_common.process import run_in_process_group  # noqa: E402
 from disruption_common.stats import percentile  # noqa: E402
+import jira_handoff  # noqa: E402
 
 # Three investigations can spend at most 24 of the 25 disruption requests per
 # rolling hour. Retries and recursive splits use the same attempt allowance.
 MAX_DISRUPTION_ATTEMPTS = 8
 RATE_LIMIT_WAIT = 15
 SIDES = ("before", "after")
+RESULT_FILE = "result.json"
+REPORT_FILE = "report.md"
 MECHANISMS = {
     "OVSVswitchdLog during disruption": "networking",
     "kube-apiserver rollouts with disruption inside": "apiserver",
@@ -51,7 +57,6 @@ COMPONENT_IMAGES = {
 }
 SAFE_JOB = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 BUILD_ID = re.compile(r"[0-9]+")
-ISSUE_KEY = re.compile(r"(?:TRT|OCPBUGS)-[1-9][0-9]*")
 
 
 def load_stages(skills_dir):
@@ -133,7 +138,7 @@ class Budget:
 
     def _disruption_request(self, ids):
         self.attempts += 1
-        return sippy._fetch_disruption_batch(ids, follow_redirects=False)
+        return sippy.fetch_disruption_batch(ids, follow_redirects=False)
 
     def retry_sleep(self, seconds):
         if seconds >= self.remaining():
@@ -144,13 +149,13 @@ class Budget:
 
 
 def stage(budget, errors, name, action, *args, default=None, **kwargs):
-    """Record a missed stage without discarding earlier evidence."""
+    """Return a stage value or record a deadline, read, or input-data failure."""
     try:
         return budget.run(action, *args, **kwargs)
     except DeadlineReached as error:
         budget.reasons.add("time_limit")
         errors.append("%s: %s" % (name, error))
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as error:
+    except (OSError, sippy.SippyError, ValueError) as error:
         errors.append("%s: %s" % (name, gcs.sanitize_process_output(str(error))))
     return default
 
@@ -180,7 +185,7 @@ def census_window(release, combinations, lower, upper, allowance, budget, errors
 def collect_runs(episode, combinations, onset, budget, errors, now):
     """Reserve runs for both sides and the onset itself, using one run ledger."""
     start, end = onset
-    radius = timedelta(days=7)
+    radius = handoff.CENSUS_RADIUS
     ranges = ((start - radius, start), (start, end), (end, min(end + radius, now)))
     # Unused capacity can flow to the next region. With two slots, keep the
     # before and after observations; with one slot, prefer the after region.
@@ -199,22 +204,28 @@ def collect_runs(episode, combinations, onset, budget, errors, now):
             budget.reasons.add("run_limit")
             continue
         batch, truncated = census_window(episode["Release"], combinations, lower, upper, allowance, budget, errors)
+        skipped = []
         for row in batch:
             pid, job = str(row.get("prow_id", "")), row.get("job")
             if (len(rows) < budget.max_runs and BUILD_ID.fullmatch(pid) and
                     isinstance(job, str) and SAFE_JOB.fullmatch(job) and
                     lower <= sippy.parse_timestamp(row.get("timestamp")) < upper):
                 rows[pid] = row
+            else:
+                skipped.append(pid if BUILD_ID.fullmatch(pid) else None)
         free = allowance - len(batch)
         charged += len(batch)
         if truncated:
             budget.reasons.add("run_limit")
-        if any(str(r.get("prow_id", "")) not in rows for r in batch):
-            errors.append("Sippy run census: skipped malformed or out-of-window run records")
+        if skipped:
+            ids = ", ".join([pid for pid in skipped if pid][:5])
+            detail = " (Prow IDs, up to five: %s)" % ids if ids else ""
+            errors.append("Sippy run census: skipped %d malformed or out-of-window run record(s)%s" %
+                          (len(skipped), detail))
     return list(rows.values()), (ranges[0][0], max(end, ranges[-1][1]))
 
 
-def measure_runs(episode, rows, budget, errors, trend_module):
+def measure_runs(episode, rows, budget, errors, stages):
     """Measure the exact backend and classify MasterNodesUpdated on its rows only."""
     ids = [str(row["prow_id"]) for row in rows]
 
@@ -257,10 +268,9 @@ def measure_runs(episode, rows, budget, errors, trend_module):
     # Known opposite-variant rows are expected exclusions, not missing data for verdicts.
     if missing:
         errors.append("%d run(s) had no exact backend measurement or no MasterNodesUpdated value" % missing)
-    runs = trend_module.build_runs(selected_rows, selected, [backend], failed=failed, exact=True)
+    runs = stages.trend.build_runs(selected_rows, selected, [backend], failed=failed, exact=True)
     for run in runs:
-        run["url"] = "https://prow.ci.openshift.org/view/gs/%s/logs/%s/%s" % (
-            gcs.GCS_BUCKET, quote(run["job"], safe=""), quote(run["prow_id"], safe=""))
+        run["url"] = stages.cohorts.PROW_VIEW % (quote(run["job"], safe=""), quote(run["prow_id"], safe=""))
     return runs, missing + mismatched
 
 
@@ -295,12 +305,11 @@ def select_cohorts(stages, trend, runs, onset):
 def analyze_run(stages, run, backend, runs_dir, errors):
     """Collect then parse one Prow run with exactly the requested probe."""
     bid = run["prow_id"]
-    runner = gcs.process_runner.set(gcs.run_in_process_group)
-    try:
-        artifacts = stages.download.process_run(run["job"], bid, str(runs_dir), gather=True)
-    finally:
-        gcs.process_runner.reset(runner)
-    for name in ("error", "gather_error", "payload_warning"):
+    artifacts = stages.download.process_run(run["job"], bid, str(runs_dir), gather=True)
+    download_error = artifacts.get("error")
+    if download_error:
+        errors.append("run %s: %s" % (bid, download_error))
+    for name in ("gather_error", "payload_warning"):
         if artifacts.get(name):
             errors.append("run %s: %s" % (bid, artifacts[name]))
     if not artifacts["timeline_files"]:
@@ -314,8 +323,10 @@ def analyze_run(stages, run, backend, runs_dir, errors):
     run["initial_payload"] = artifacts["initial_payload"]
     run["target_payload"] = artifacts["target_payload"]
     state.write_json_atomic(str(runs_dir / bid / "parsed.json"), evidence, indent=2)
-    if artifacts.get("error") or evidence["summary"]["network_liveness_status"] in ("degraded", "unreliable"):
-        errors.append("run %s: excluded from comparison due to incomplete artifacts or degraded liveness" % bid)
+    if download_error:
+        return None
+    if evidence["summary"]["network_liveness_status"] in ("degraded", "unreliable"):
+        errors.append("run %s: excluded from comparison due to degraded liveness" % bid)
         return None
     if run["seconds"] > 0 and not evidence["disruptions"]:
         errors.append("run %s: Sippy reported disruption but no matching intervals were downloaded" % bid)
@@ -348,6 +359,7 @@ def component_for_signal(signal_name):
 
 
 def compare_evidence(stages, cohorts, parsed, rules):
+    """Return the comparison matrix and corroborated mechanisms for specific jobs."""
     jobs = {side: {r["job"] for r in cohorts[side] if r["prow_id"] in parsed[side]} for side in SIDES}
     shared = jobs["before"] & jobs["after"]
     matrix, _ = stages.compare.build_matrix(parsed)
@@ -391,13 +403,16 @@ def job_suspects(stages, aligned, images, arch, cache_dir, runs_dir, errors, job
     after = releases["after"][0] if releases["after"] else None
     suspects = []
     if before and after and before != after:
+        seen = set()
         try:
             data, _ = stages.payload_prs.load_changelog(before, after, arch=arch, cache_dir=cache_dir)
             for component in stages.payload_prs.components(data, images):
                 for pr in component["prs"]:
                     url = handoff.https_link(pr["url"], "github.com")
-                    if url and not any(s["url"] == url for s in suspects):
-                        suspects.append(dict(component=component["component"], summary=pr["title"] or url, url=url))
+                    image = component["component"]
+                    if url and (image, url) not in seen:
+                        seen.add((image, url))
+                        suspects.append(dict(component=image, summary=pr["title"] or url, url=url))
         except stages.payload_prs.ChangelogError as error:
             errors.append("change suspects for %s: %s" % (job, error))
     if suspects:
@@ -421,12 +436,14 @@ def job_suspects(stages, aligned, images, arch, cache_dir, runs_dir, errors, job
 
 
 def find_suspects(stages, cohorts, parsed, mechanisms, arch, cache_dir, runs_dir, budget, errors):
-    """Shortlist changes per job and retain completed lookups if a later job times out."""
-    images_by_job = {}
+    """Return the shortlist and its job/component-linked URLs for Jira matching."""
+    components_by_job = {}
     for item in mechanisms:
-        images_by_job.setdefault(item["job"], set()).update(COMPONENT_IMAGES[item["component"]])
+        components_by_job.setdefault(item["job"], set()).add(item["component"])
     suspects = {}
-    for job, images in images_by_job.items():
+    change_candidates = {}
+    for job, components in components_by_job.items():
+        images = {image for component in components for image in COMPONENT_IMAGES[component]}
         aligned = {side: [r for r in cohorts[side] if r["job"] == job and r["prow_id"] in parsed[side]]
                    for side in SIDES}
         matches = stage(budget, errors, "change suspects for %s" % job, job_suspects,
@@ -434,67 +451,44 @@ def find_suspects(stages, cohorts, parsed, mechanisms, arch, cache_dir, runs_dir
         for suspect in matches:
             key = (suspect["url"], None if suspect["url"] else suspect["component"])
             suspects.setdefault(key, suspect)
+            if suspect["url"]:
+                for component in sorted(components):
+                    if suspect["component"] in COMPONENT_IMAGES[component]:
+                        url = suspect["url"]
+                        change_candidates[(job, component, url)] = dict(job=job, component=component, url=url)
         if not budget.remaining():
             break
-    return list(suspects.values())
+    return list(suspects.values()), list(change_candidates.values())
 
 
-def jira_matches(request, mechanisms, adapter, errors):
-    """Use the caller's read-only Jira adapter, with evidence for every demonstrated match."""
-    process = gcs.run_in_process_group([str(adapter)], input=json.dumps(request), text=True, capture_output=True)
+def read_jira_adapter(request, adapter):
+    """Run the compatible read-only adapter, importing results through the local match validator."""
+    try:
+        process = run_in_process_group([str(adapter)], input=json.dumps(request), text=True,
+                                       capture_output=True, discard_stderr=True)
+    except OSError as error:
+        raise jira_handoff.MatchError("read-only Jira adapter could not be started") from error
+    except UnicodeError as error:
+        raise jira_handoff.MatchError("read-only Jira adapter returned invalid text") from error
     if process.returncode != 0:
-        raise ValueError("read-only Jira adapter exited %d" % process.returncode)
-    data = json.loads(process.stdout)
-    if not isinstance(data, dict) or type(data.get("complete")) is not bool:
-        raise ValueError("Jira adapter must return a boolean complete and a matches array")
-    matches = data.get("matches")
-    if not isinstance(matches, list):
-        raise ValueError("Jira adapter must return a matches array")
-    valid = {m["signal"] for m in mechanisms}
-    reasons = {
-        "credentials_unavailable": "Jira read credentials unavailable",
-        "service_unavailable": "Jira read service unavailable",
-    }
-    reason = data.get("reason")
-    if reason is not None:
-        if reason not in reasons or data["complete"]:
-            raise ValueError("invalid Jira coverage reason")
-        errors.append(reasons[reason])
-    status = "complete" if data["complete"] else "partial"
-    if reason is not None and not matches:
-        status = "unavailable"
-    result = {"status": status, "demonstrated": [], "related": []}
-    seen = set()
-    for item in matches:
-        if not isinstance(item, dict):
-            raise ValueError("Jira matches must be objects")
-        key = handoff.text(item.get("key"), "Jira key")
-        if not ISSUE_KEY.fullmatch(key) or key in seen:
-            raise ValueError("invalid or duplicate Jira key")
-        seen.add(key)
-        evidence = handoff.text(item.get("evidence"), "Jira evidence")
-        signal_name = item.get("signal")
-        classification = item.get("classification")
-        if classification not in ("demonstrated", "related"):
-            raise ValueError("Jira classification must be demonstrated or related")
-        demonstrated = classification == "demonstrated" and isinstance(signal_name, str) and signal_name in valid
-        kind = "demonstrated" if demonstrated else "related"
-        result[kind].append(dict(key=key, url="https://" + known_issues.CLOUD_ID + "/browse/" + key,
-                                 evidence=evidence, signal=signal_name if demonstrated else None,
-                                 accounts_for_change=demonstrated and item.get("accounts_for_change") is True))
-    return result
+        raise jira_handoff.MatchError("read-only Jira adapter exited %d" % process.returncode)
+    try:
+        data = json.loads(process.stdout)
+    except json.JSONDecodeError as error:
+        raise jira_handoff.MatchError("read-only Jira adapter returned invalid JSON") from error
+    return jira_handoff.parse_matches(data, request)
 
 
 def percentile_deltas(episode, cohorts):
+    """Return the matched scan rules and sampled-cohort differences in seconds."""
     before, after = ([run["seconds"] for run in cohorts[side]] for side in SIDES)
     deltas = {key: round(percentile(after, int(key[1:])) - percentile(before, int(key[1:])), 1)
               if before and after else None for key in handoff.PERCENTILES}
     return {"scan": episode["matched_rules"], "cohorts_seconds": deltas}
 
 
-def verdict_for(episode, cohorts, transition, mechanisms, jira, budget, errors):
-    if any(issue["accounts_for_change"] for issue in jira["demonstrated"]):
-        return "explained", "A changed mechanism matches a tracked change that accounts for the increase."
+def verdict_for(episode, cohorts, transition, mechanisms, budget, errors):
+    """Return the verdict supported by scan and cohort evidence alone."""
     if mechanisms:
         return "partially explained", ("The compared runs show a changed mechanism during the disruption. "
                                        "The triggering change is unconfirmed.")
@@ -505,7 +499,7 @@ def verdict_for(episode, cohorts, transition, mechanisms, jira, budget, errors):
             and episode["Relevance"] >= 2 and healthy and not transition
             and all(after[p] <= before[p] for p in ("p50", "p95"))
             and all(delta <= 0 for delta in percentile_deltas(episode, cohorts)["cohorts_seconds"].values())):
-        return "within historical range", ("The scan confirms the 90-day historical range, and the sampled "
+        return "within historical range", ("The scan confirms the historical range, and the sampled "
                                            "runs show no percentile increase around the onset window.")
     return "unresolved", "The collected evidence does not establish what caused the reported increase."
 
@@ -515,7 +509,7 @@ def investigate(episode, onset, variants, combinations, stages, output, cache_di
     errors = []
     now = datetime.now(timezone.utc)
     rows, census = collect_runs(episode, combinations, onset, budget, errors, now)
-    runs, missing = measure_runs(episode, rows, budget, errors, stages.trend)
+    runs, missing = measure_runs(episode, rows, budget, errors, stages)
     trend_series = {"release": episode["Release"]}
     trend = stage(budget, errors, "trend", stages.trend.analyze, trend_series, runs, *census,
                   stages.trend.choose_bucket((census[1] - census[0]).days), "run_limit" in budget.reasons)
@@ -528,35 +522,34 @@ def investigate(episode, onset, variants, combinations, stages, output, cache_di
     parsed = analyze_cohorts(stages, cohorts, episode["BackendName"], output / "runs", budget, errors)
     matrix, mechanisms = stage(budget, errors, "cohort comparison", compare_evidence,
                                stages, cohorts, parsed, episode["matched_rules"], default=([], []))
-    suspects = find_suspects(stages, cohorts, parsed, mechanisms, episode["Architecture"],
-                             cache_dir, output / "runs", budget, errors)
+    suspects, change_candidates = find_suspects(stages, cohorts, parsed, mechanisms, episode["Architecture"],
+                                               cache_dir, output / "runs", budget, errors)
+    for side in SIDES:
+        for run in cohorts[side]:
+            run["analyzed"] = run["prow_id"] in parsed[side]
     request = known_issues.build_queries(
         [episode["BackendName"]], keywords=sorted({m["signal"].split(" (", 1)[0] for m in mechanisms}),
         signals=sorted({key for key, component in (("ovs", "networking"), ("etcd", "etcd"))
                         if any(m["component"] == component for m in mechanisms)}))
     request["mechanisms"] = mechanisms
     request["suspects"] = suspects
+    request["change_candidates"] = change_candidates
     request["episode"] = episode
     request["cohorts"] = {side: cohorts[side] for side in SIDES}
     state.write_json_atomic(str(output / "jira-queries.json"), request, indent=2)
-    jira = {"status": "unavailable", "demonstrated": [], "related": []}
+    jira, jira_errors = jira_handoff.unavailable(), []
     if jira_adapter:
-        jira = stage(budget, errors, "Jira read", jira_matches, request, mechanisms, jira_adapter, errors,
-                     default=jira)
+        jira, coverage_errors = stage(budget, jira_errors, "Jira read", read_jira_adapter, request, jira_adapter,
+                                      default=(jira, []))
+        jira_errors.extend(coverage_errors)
     if not budget.remaining():
         budget.reasons.add("time_limit")
 
-    verdict, summary = verdict_for(episode, cohorts, transition, mechanisms, jira, budget, errors)
-    if budget.reasons:
-        summary += " The investigation reached a budget limit."
+    verdict, summary = verdict_for(episode, cohorts, transition, mechanisms, budget, errors)
+    baseline = dict(verdict=verdict, summary=summary, errors=errors)
     components = {m["component"] for m in mechanisms}
-    for side in SIDES:
-        for run in cohorts[side]:
-            run["analyzed"] = run["prow_id"] in parsed[side]
     result = {
         "schema_version": 1,
-        "summary": summary,
-        "verdict": verdict,
         "budget_exhausted": bool(budget.reasons),
         "budget": {"max_runs": budget.max_runs, "sippy_disruption_attempts": budget.attempts,
                    "exhausted": sorted(budget.reasons)},
@@ -575,27 +568,28 @@ def investigate(episode, onset, variants, combinations, stages, output, cache_di
         "cohorts": {side: cohorts[side] for side in SIDES},
         "representative_prow_links": {side: [r["url"] for r in cohorts[side] if r["analyzed"]] for side in SIDES},
         "suspects": suspects,
-        "known_issues": jira,
-        "grafana_link": handoff.grafana_link(episode, onset),
+        "grafana_link": handoff.grafana_link(episode, onset, now),
         "suggested_component": next(iter(components)) if len(components) == 1 else None,
         "mechanisms": mechanisms,
-        "errors": errors,
     }
-    if len(jira["demonstrated"]) == 1:
-        result["jira_link"] = jira["demonstrated"][0]["url"]
+    jira_handoff.apply_matches(result, baseline, jira, jira_errors)
     notes = (trend or {}).get("caveats", []) + cohorts["notes"]
+    finalization = dict(version=1, baseline=baseline,
+                        evidence_digest=jira_handoff.evidence_digest(result, request, baseline, notes))
     state.write_json_atomic(str(output / "investigation.json"),
                             {"episode": episode, "variants": variants, "trend": trend, "runs": runs,
-                             "cohorts": cohorts, "comparison": matrix, "notes": notes}, indent=2)
+                             "cohorts": cohorts, "comparison": matrix, "notes": notes,
+                             "jira_finalization": finalization}, indent=2)
     return result, notes
 
 
 def markdown_text(value):
-    """Escape text supplied by the scan, artifacts, or Jira."""
+    """Escape text supplied by the scan or artifacts for Markdown display."""
     return re.sub(r'([\\`*_{}\[\]()#+.!|<>])', r'\\\1', " ".join(str(value).split()))
 
 
 def report(result, notes):
+    """Render the Markdown report from the structured result and original notes."""
     episode = result["episode"]
     line = markdown_text
     out = ["# Disruption regression — %s (%s)" % (line(episode["BackendName"]), line(episode["Release"])),
@@ -647,40 +641,89 @@ def report(result, notes):
     return "\n".join(out).rstrip() + "\n"
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--episode", required=True, type=Path, help="Normalized V5 handoff JSON")
-    parser.add_argument("--output-dir", required=True, type=Path, help="Directory for this investigation")
-    parser.add_argument("--time-limit-seconds", required=True, type=float)
-    parser.add_argument("--max-runs", required=True, type=int, help="Maximum distinct Prow runs across all stages")
-    parser.add_argument("--cache-dir", type=Path, default=Path(".work/disruption-analysis/cache"),
-                        help="Cache directory for payload changelogs")
-    parser.add_argument("--skills-dir", type=Path, default=HERE.parent, help="Root of the installed disruption skills")
-    parser.add_argument("--jira-adapter", type=Path, help="Optional executable providing read-only Jira search")
-    args = parser.parse_args(argv)
+def write_outputs(output, result, notes):
+    """Stage both renders before replacing either file."""
+    report_path = output / REPORT_FILE
+    with tempfile.TemporaryDirectory(dir=output) as directory:
+        staged = Path(directory)
+        (staged / REPORT_FILE).write_text(report(result, notes), encoding="utf-8")
+        state.write_json_atomic(str(staged / RESULT_FILE), result, indent=2)
+        previous_report = staged / "previous-report"
+        if report_path.exists():
+            previous_report.write_bytes(report_path.read_bytes())
+            mode = report_path.stat().st_mode & 0o777
+            previous_report.chmod(mode)
+            (staged / REPORT_FILE).chmod(mode)
+        os.replace(staged / REPORT_FILE, report_path)
+        try:
+            os.replace(staged / RESULT_FILE, output / RESULT_FILE)
+        except OSError:
+            if previous_report.exists():
+                os.replace(previous_report, report_path)
+            else:
+                report_path.unlink()
+            raise
+
+
+def investigate_from_args(args, parser):
+    """Validate investigation arguments before creating files or calling the stages."""
     try:
         with args.episode.open() as src:
             episode, onset, variants = handoff.load_episode(json.load(src))
         combinations = [dict(variants, **overrides) for overrides in sippy.variant_overrides(variants)]
-        stages = load_stages(args.skills_dir)
+        stages = load_stages(args.skills_dir or HERE.parent)
         budget = Budget(args.time_limit_seconds, args.max_runs)
         output = args.output_dir.resolve()
         adapter = args.jira_adapter.resolve() if args.jira_adapter else None
-        if any((output / name).exists() for name in ("result.json", "report.md", "investigation.json",
+        if any((output / name).exists() for name in (RESULT_FILE, REPORT_FILE, "investigation.json",
                                                      "jira-queries.json")):
             raise ValueError("output directory already contains an investigation; choose a new directory")
     except (OSError, ValueError, OverflowError, sippy.SippyError) as error:
         parser.error(str(error))
+    (output / "runs").mkdir(parents=True)
+    cache_dir = args.cache_dir or Path(".work/disruption-analysis/cache")
+    result, notes = investigate(episode, onset, variants, combinations, stages, output, cache_dir, budget, adapter)
+    return output, result, notes
+
+
+def main(argv=None):
+    """Run an investigation or finalize saved results with local Jira matches."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--episode", type=Path, help="Sippy Series or normalized V5 handoff JSON")
+    mode.add_argument("--finalize", type=Path, help="Existing output directory to update with local Jira matches")
+    parser.add_argument("--jira-matches", type=Path, help="Caller-supplied JSON matches for --finalize")
+    parser.add_argument("--output-dir", type=Path, help="Directory for this investigation")
+    parser.add_argument("--time-limit-seconds", type=float)
+    parser.add_argument("--max-runs", type=int, help="Maximum distinct Prow runs across all stages")
+    parser.add_argument("--cache-dir", type=Path, help="Cache directory for payload changelogs")
+    parser.add_argument("--skills-dir", type=Path, help="Root of the installed disruption skills")
+    parser.add_argument("--jira-adapter", type=Path, help="Optional executable providing read-only Jira search")
+    args = parser.parse_args(argv)
+    required = ("output_dir", "time_limit_seconds", "max_runs")
+    if args.finalize is not None:
+        if args.jira_matches is None or any(getattr(args, key) is not None
+                                            for key in (*required, "cache_dir", "skills_dir", "jira_adapter")):
+            parser.error("--finalize requires --jira-matches and takes no investigation options")
+        try:
+            output = args.finalize.resolve()
+            result, notes = jira_handoff.prepare_finalization(output, args.jira_matches)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+    else:
+        if args.jira_matches is not None:
+            parser.error("--jira-matches requires --finalize")
+        missing = ["--" + option.replace("_", "-") for option in required if getattr(args, option) is None]
+        if missing:
+            parser.error("--episode requires " + ", ".join(missing))
     try:
-        (output / "runs").mkdir(parents=True)
-        result, notes = investigate(episode, onset, variants, combinations, stages, output, args.cache_dir,
-                                    budget, adapter)
-        (output / "report.md").write_text(report(result, notes), encoding="utf-8")
-        state.write_json_atomic(str(output / "result.json"), result, indent=2)
+        if args.finalize is None:
+            output, result, notes = investigate_from_args(args, parser)
+        write_outputs(output, result, notes)
     except OSError as error:
         print("Cannot write investigation output: %s" % error, file=sys.stderr)
         return 1
-    print(output / "result.json")
+    print(output / RESULT_FILE)
     return 0
 
 

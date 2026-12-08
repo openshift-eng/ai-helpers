@@ -18,7 +18,7 @@ The entry point for disruption questions. It does no analysis itself: it chooses
 
 ## Unattended W3 from a scan episode
 
-When the caller explicitly passes `--unattended`, read the [handoff and result contract](references/unattended.md) and invoke `unattended.py` with the episode file, output directory, wall-clock limit, and total run limit provided by the caller. Use the script's result JSON and Markdown report as the outcome. This entry uses the episode's onset window, runs without user checkpoints or optional controls, and only supports read-only Jira matching. Invalid input returns an input error. Return partial results with their verdict and budget status.
+When the caller explicitly passes `--unattended`, read the [handoff and result contract](references/unattended.md) and invoke `unattended.py` with the episode file, output directory, wall-clock limit, and total run limit provided by the caller. The episode can be the Sippy scan's serialized Series. Use the script's result JSON and Markdown report as the outcome. If the caller supplies local Jira matches, finalize the existing investigation using the same contract. The initial result is usable without finalization. Invalid input returns an input error. Return partial results with their verdict and budget status.
 
 ## Step 1: Choose the workflow
 

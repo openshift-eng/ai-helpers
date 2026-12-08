@@ -20,51 +20,68 @@ fresh output directory each time.
 
 ## Input
 
-Use one normalized scan series per JSON file. The V5 column names retain their case
-and values. Supply one matched-rule object per baseline, lookback and percentile,
-with the scan's signed delta in seconds. The Grafana view uses the longest
-lookback and, among tied rules, the highest percentile. An explicit onset
-window still sets the view's absolute time range.
-`compare_release` is required for `prev_ga` and optional for `14d`.
+Pass one Sippy disruption scan `Series` object per JSON file. The caller can add
+`episode_id` and `onset_window` without rewriting the scan fields. A
+`days_ago` rule uses the scan's configurable baseline. Each matched
+`prev_ga` lookback needs a corresponding delta with `compare.release`.
+The result carries each rule's name, threshold, hold count and placeholder
+flag when present.
 
 ```json
 {
   "episode_id": "example-episode",
-  "Release": "5.0",
-  "BackendName": "openshift-api-http2-service-network-reused-connections",
-  "Platform": "azure",
-  "Architecture": "amd64",
-  "Topology": "ha",
-  "Network": "ovn",
-  "IPMode": "ipv4",
-  "UpgradeType": "micro",
-  "MasterNodesUpdated": "Y",
-  "FeatureSet": "default",
-  "Relevance": 3,
-  "JobRuns": 32,
-  "ReportDate": "2026-05-10",
-  "compare_release": "4.22",
+  "release": "5.0",
+  "backend_name": "openshift-api-http2-service-network-reused-connections",
+  "platform": "azure",
+  "architecture": "amd64",
+  "topology": "ha",
+  "network": "ovn",
+  "ip_mode": "ipv4",
+  "upgrade_type": "micro",
+  "master_nodes_updated": "Y",
+  "feature_set": "default",
+  "relevance": 3,
+  "job_runs": 32,
+  "report_date": "2026-05-10",
   "matched_rules": [
-    {"baseline": "prev_ga", "lookback": 7, "percentile": "P95", "delta_seconds": 6.2},
-    {"baseline": "14d", "lookback": 3, "percentile": "P75", "delta_seconds": 2.1}
+    {"rule": "example-ga", "baseline": "prev_ga", "lookback_days": 5, "percentile": "P95",
+     "delta_seconds": 6.2, "threshold_seconds": 3.0, "hold_reports": 2},
+    {"rule": "example-recent", "baseline": "days_ago", "lookback_days": 3, "percentile": "P75",
+     "delta_seconds": 2.1, "threshold_seconds": 2.0, "hold_reports": 1}
+  ],
+  "deltas": [
+    {"baseline": "prev_ga", "lookback_days": 5, "compare": {"release": "4.22"}}
+  ],
+  "ranges": [
+    {"lookback_days": 5, "percentile": "P95", "within": true},
+    {"lookback_days": 3, "percentile": "P75", "within": null}
   ],
   "onset_window": {"start": "2026-05-09T00:00:00Z", "end": "2026-05-10T00:00:00Z"}
 }
 ```
 
-- `episode_id` is optional. Supply the optional `within_historical_range` boolean only
-  when the scan assessed its 90-day range on fresh, complete data.
+- The runner accepts positive integer lookbacks that produce representable observation dates.
+  To establish historical coverage, every matched lookback and percentile needs a
+  matching `ranges` entry with `within: true`. A missing entry or `null` supplies
+  no affirmative range evidence.
 - The onset is an observation interval `[start, end)` with explicit UTC offsets.
-  An explicit onset has the lag applied already. With no onset, the runner derives
-  the UTC observation interval from the longest matched lookback. Midnight on
-  `ReportDate` is the exclusive end. A one-day value reported May 10 covers May 9.
-- Sippy receives `Upgrade` from `UpgradeType`, `NetworkStack` from `IPMode`,
+  An explicit onset spans up to 90 days and has the lag applied already. With no
+  onset, the runner derives the interval from the longest matched lookback. Midnight on
+  `report_date` is the exclusive end. A one-day value reported May 10 covers May 9.
+- Sippy receives `Upgrade` from `upgrade_type`, `NetworkStack` from `ip_mode`,
   and the other job variant keys as supplied. Commas in those job variants
   separate exact alternatives. Each combination uses a Sippy query
   that requires all its variant values. The runner supports up to 20
   combinations and applies the run limit to the merged, deduplicated census.
   Only exact backend rows and exact `MasterNodesUpdated` values can score a run.
   The runner applies no OS filter, including when the caller supplies extra fields.
+
+Existing callers can still pass PascalCase V5 fields such as `Release`,
+`BackendName`, `ReportDate`, `JobRuns` and `MasterNodesUpdated`,
+with `lookback` in the matched rules and `14d` for the legacy baseline.
+For that shape, supply `compare_release` for `prev_ga` and use
+`within_historical_range: true` only when fresh, complete scan data supports it.
+The result's `episode` uses the normalized V5 field names for either input shape.
 
 ## Stages and ceilings
 
@@ -101,17 +118,25 @@ the census and all subsequent stages.
 
 ## Read-only Jira matching
 
-`jira-queries.json` contains the existing known-issue queries, the observed
-mechanisms, the cohorts with available payload and Prow links, and the shortlist.
-If the host supplies `--jira-adapter /path/to/executable`,
-the runner passes that object as JSON on standard input and expects a JSON
-object on standard output. Use the host's existing read-only Jira access. The adapter
-should return partial coverage if it hits a search failure or leaves any query page unread.
-The runner has no Jira write operation. With no adapter, it reports Jira as unavailable.
-An adapter can report missing read credentials or an unavailable service by
-returning `"complete": false` with `"reason": "credentials_unavailable"` or
-`"reason": "service_unavailable"`. Return any matches already classified, or
-an empty `matches` array when the search could not start.
+The initial run produces usable reports without Jira access. Read
+`jira-queries.json` for the search queries, observed mechanisms, cohorts,
+shortlist, and candidate URLs grouped by job and component. Run the searches
+with the caller's read-only Jira tools and save the matches in a separate
+local file. Set `complete` to false if a search failed or any page remains
+unread. Use `credentials_unavailable` or `service_unavailable` as the optional
+`reason` when appropriate.
+
+```bash
+python3 plugins/disruption/skills/investigate-disruption/unattended.py \
+  --finalize .work/disruption-analysis/example \
+  --jira-matches matches.json
+```
+
+Finalization uses the saved investigation and makes no external calls. It
+replaces the Jira-derived fields, verdict and summary in both reports while
+retaining the original budget and evidence. Run finalization serially. The
+same matches can be applied again to reproduce the same reports. Keep the
+original `investigation.json` and `jira-queries.json` with the reports.
 
 This example uses a synthetic issue key.
 
@@ -123,18 +148,26 @@ This example uses a synthetic issue key.
       "key": "OCPBUGS-900000004",
       "classification": "demonstrated",
       "signal": "OVSVswitchdLog during disruption (max poll ms)",
-      "evidence": "The tracked fix explains the same timed stalls in the referenced after runs.",
+      "job": "periodic-ci-test-5.0-e2e-azure-ovn",
+      "suspect_url": "https://github.com/example/ovn-kubernetes/pull/1",
       "accounts_for_change": true
     }
   ]
 }
 ```
 
-The adapter should use `demonstrated` only for a mechanism linked to the run
-evidence, with the exact signal name in the request. Use `related` for context.
-Set `accounts_for_change` only when the tracked change accounts for the observed
-increase, for example with a verified payload edge and signature. A purported
-demonstrated match without a matching signal is recorded as related.
+Use `demonstrated` when the issue matches the exact recorded mechanism.
+Supply `job` when the signal occurs on multiple jobs. A claim can affect the
+verdict when it also sets `accounts_for_change` and names a recorded
+`suspect_url` for that job and mechanism component. Use `related` for context.
+The runner generates its evidence descriptions from these references.
+Optional free-text `evidence` is accepted for compatibility and omitted from
+both reports.
+
+The optional `--jira-adapter /path/to/executable` can still perform caller-owned
+read-only searches during the initial run. It reads the query JSON on stdin and
+returns the same match format on stdout. Adapter failures retain the original
+evidence and produce a bounded diagnostic.
 
 ## Output
 
@@ -167,8 +200,8 @@ state are retained for inspection.
   measured cohorts, and no observed increase in the comparison. Missing data
   or the absence of a detected transition alone cannot establish it.
 
-The Grafana URL uses the exact `var-*` keys from the public `ALERT_LINK` fixture
-in [test_series.py](../../../tests/test_series.py), including percentile and
-lookback. It adds absolute time bounds. The baseline fixture has no IPMode,
-FeatureSet, compare-release, or OS dashboard parameters. Live alert annotation
-parity still needs verification.
+The Grafana link uses the established dashboard variable names, the longest
+matched lookback and the highest percentile on a tie. The display starts
+14 days before onset and extends through the report date or 14 days past
+onset, whichever is later. The added post-onset context stops at the current
+time. These display bounds leave the onset, census and cohort windows intact.

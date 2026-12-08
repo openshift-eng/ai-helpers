@@ -92,7 +92,7 @@ def test_list_timeline_files_success():
         "gs://test-platform-results-public/logs/job/123/artifacts/target/openshift-e2e-test/artifacts/junit/e2e-timelines_spyglass_20260804-012513.json\n"
     )
     mock_result.stderr = ""
-    with patch("subprocess.run", return_value=mock_result) as run:
+    with patch("disruption_common.gcs.run_in_process_group", return_value=mock_result) as run:
         files, error = list_timeline_files("job", "123")
     assert error is None
     assert len(files) == 2
@@ -109,7 +109,7 @@ def test_list_timeline_files_failure_keeps_stderr():
         "ERROR: There was a problem refreshing your current auth tokens: "
         "Reauthentication failed. cannot prompt during non-interactive execution.\n"
     )
-    with patch("subprocess.run", return_value=mock_result):
+    with patch("disruption_common.gcs.run_in_process_group", return_value=mock_result):
         files, error = list_timeline_files("job", "123")
     assert files == []
     assert error is not None
@@ -122,7 +122,7 @@ def test_list_timeline_files_no_matches_is_not_a_command_failure():
     mock_result.returncode = 1
     mock_result.stdout = ""
     mock_result.stderr = "ERROR: (gcloud.storage.ls) One or more URLs matched no objects.\n"
-    with patch("subprocess.run", return_value=mock_result):
+    with patch("disruption_common.gcs.run_in_process_group", return_value=mock_result):
         files, error = list_timeline_files("job", "123")
     assert files == []
     assert error is None
@@ -163,7 +163,7 @@ def test_process_run_full_success():
         os.makedirs(os.path.dirname(marker))
         with open(marker, "w") as f:
             f.write("left from an earlier partial download\n")
-        with patch("subprocess.run", side_effect=mock_subprocess_run):
+        with patch("disruption_common.gcs.run_in_process_group", side_effect=mock_subprocess_run):
             r = process_run("my-job", "999", tmpdir)
         assert not os.path.exists(marker)
 
@@ -185,7 +185,7 @@ def test_process_run_prowjob_download_fails():
     )
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        with patch("subprocess.run", return_value=mock_result):
+        with patch("disruption_common.gcs.run_in_process_group", return_value=mock_result):
             r = process_run("my-job", "999", tmpdir)
 
     assert r["error"].startswith("failed to download prowjob.json:")
@@ -214,7 +214,7 @@ def test_process_run_listing_failure_is_not_an_empty_list():
         return result
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        with patch("subprocess.run", side_effect=mock_subprocess_run):
+        with patch("disruption_common.gcs.run_in_process_group", side_effect=mock_subprocess_run):
             r = process_run("my-job", "999", tmpdir)
         assert os.path.isfile(os.path.join(tmpdir, "999", "logs", "prowjob.json"))
 
@@ -253,7 +253,7 @@ def test_process_run_keeps_successful_timeline_when_another_fails():
         return result
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        with patch("subprocess.run", side_effect=mock_subprocess_run):
+        with patch("disruption_common.gcs.run_in_process_group", side_effect=mock_subprocess_run):
             r = process_run("my-job", "999", tmpdir)
         marker = os.path.join(tmpdir, "999", "logs", INCOMPLETE_MARKER)
         with open(marker) as f:
@@ -266,13 +266,13 @@ def test_process_run_keeps_successful_timeline_when_another_fails():
 
 
 def test_download_file_timeout_and_launch_errors():
-    with patch("subprocess.run",
+    with patch("disruption_common.gcs.run_in_process_group",
                side_effect=subprocess.TimeoutExpired(cmd=["gcloud"], timeout=120)):
         ok, error = download_file("gs://bucket/prowjob.json", "/tmp/prowjob.json")
     assert ok is False
     assert error == "timed out after 120s"
 
-    with patch("subprocess.run",
+    with patch("disruption_common.gcs.run_in_process_group",
                side_effect=OSError(2, "No such file or directory")):
         ok, error = download_file("gs://bucket/prowjob.json", "/tmp/prowjob.json")
     assert ok is False
@@ -470,7 +470,7 @@ def test_extract_payloads_fills_a_missing_env_side_from_the_annotation():
 
 
 def _gcs_mock(prowjob, files, calls):
-    """subprocess.run stand-in: prowjob.json, one timeline, and gather-extra files by name."""
+    """Process runner stand-in for prowjob.json, a timeline, and gather-extra files."""
     def run(cmd, **kwargs):
         calls.append(cmd)
         result = MagicMock()
@@ -502,7 +502,7 @@ def _gcs_mock(prowjob, files, calls):
 def test_process_run_payloads_from_env_skip_clusterversion():
     calls = []
     with tempfile.TemporaryDirectory() as tmpdir:
-        with patch("subprocess.run", side_effect=_gcs_mock(UPGRADE_PROWJOB, {}, calls)):
+        with patch("disruption_common.gcs.run_in_process_group", side_effect=_gcs_mock(UPGRADE_PROWJOB, {}, calls)):
             r = process_run("my-job", "999", tmpdir)
     assert r["error"] is None
     assert r["payload_source"] == "prowjob-env"
@@ -516,7 +516,7 @@ def test_process_run_falls_back_to_clusterversion():
     calls = []
     with tempfile.TemporaryDirectory() as tmpdir:
         mock = _gcs_mock(prowjob, {"clusterversion.json": CLUSTERVERSION}, calls)
-        with patch("subprocess.run", side_effect=mock):
+        with patch("disruption_common.gcs.run_in_process_group", side_effect=mock):
             r = process_run("my-job", "999", tmpdir)
         assert os.path.isfile(os.path.join(tmpdir, "999", "gather", "clusterversion.json"))
     cv_calls = [c for c in calls if c[3].endswith("clusterversion.json")]
@@ -540,7 +540,7 @@ def test_process_run_falls_back_to_clusterversion_when_listing_fails():
         return base(cmd, **kwargs)
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        with patch("subprocess.run", side_effect=mock):
+        with patch("disruption_common.gcs.run_in_process_group", side_effect=mock):
             r = process_run("my-job", "999", tmpdir)
     assert r["error"].startswith("failed to list timeline files:")
     assert r["target_payload"] == "5.1.0-0.ci-2026-11-09-112923"
@@ -550,7 +550,7 @@ def test_process_run_falls_back_to_clusterversion_when_listing_fails():
 def test_process_run_payload_warning_does_not_set_error():
     prowjob = {"spec": {"pod_spec": {"containers": [{"args": ["--target=e2e"]}]}}}
     with tempfile.TemporaryDirectory() as tmpdir:
-        with patch("subprocess.run", side_effect=_gcs_mock(prowjob, {}, [])):
+        with patch("disruption_common.gcs.run_in_process_group", side_effect=_gcs_mock(prowjob, {}, [])):
             r = process_run("my-job", "999", tmpdir)
     assert r["error"] is None
     assert r["target_payload"] is None
@@ -563,7 +563,7 @@ def test_process_run_gather_downloads_gather_extra():
     files = {"events.json": {"items": []}, "configmaps.json": {"items": []},
              "releaseinfo.json": {"references": {}}}
     with tempfile.TemporaryDirectory() as tmpdir:
-        with patch("subprocess.run", side_effect=_gcs_mock(UPGRADE_PROWJOB, files, calls)):
+        with patch("disruption_common.gcs.run_in_process_group", side_effect=_gcs_mock(UPGRADE_PROWJOB, files, calls)):
             r = process_run("my-job", "999", tmpdir, gather=True)
         gather_dir = os.path.join(tmpdir, "999", "gather")
         assert sorted(os.listdir(gather_dir)) == ["configmaps.json", "events.json", "releaseinfo.json"]

@@ -1,6 +1,5 @@
 """Offline integration tests for the unattended W3 entry and its contract."""
 
-import ast
 import copy
 import json
 import sys
@@ -47,6 +46,37 @@ def episode():
         "matched_rules": [{"baseline": "prev_ga", "lookback": 7, "percentile": "P95", "delta_seconds": 6.2},
                           {"baseline": "14d", "lookback": 3, "percentile": "P75", "delta_seconds": 2.1}],
         "onset_window": {"start": "2026-05-09T00:00:00Z", "end": "2026-05-10T00:00:00Z"},
+    }
+
+
+@pytest.fixture
+def scan_series():
+    """A synthetic object with the serialized field names from Sippy's Series."""
+    zeros = {"p50": 0, "p75": 0, "p95": 0}
+    return {
+        "rank": 1, "release": "5.0", "backend_name": BACKEND, "platform": "azure", "architecture": "amd64",
+        "topology": "ha", "network": "ovn", "ip_mode": "ipv4", "upgrade_type": "micro",
+        "master_nodes_updated": "Y", "feature_set": "default", "report_date": "2026-05-10",
+        "relevance": 3, "job_runs": 32, "severity": 2.0,
+        "matched_rules": [
+            {"rule": "fixture-prev-ga", "baseline": "prev_ga", "lookback_days": 5, "percentile": "P95",
+             "threshold_seconds": 3.0, "delta_seconds": 6.2, "hold_reports": 2, "placeholder": True},
+            {"rule": "fixture-days-ago", "baseline": "days_ago", "lookback_days": 2, "percentile": "P75",
+             "threshold_seconds": 1.0, "delta_seconds": 2.1, "hold_reports": 1},
+        ],
+        "deltas": [
+            {"baseline": baseline, "lookback_days": days, "job_runs": 32, "current": zeros, "delta": zeros,
+             "compare": {"release": release, "report_date": report_date, "lookback_days": 3,
+                         "job_runs": 30, "values": zeros}}
+            for baseline, days, release, report_date in
+            (("prev_ga", 5, "4.22", "2026-04-01"), ("days_ago", 2, "5.0", "2026-04-30"))
+        ],
+        "ranges": [
+            {"lookback_days": days, "percentile": percentile, "current": 5, "min": low, "max": high,
+             "reports": reports, "within": within}
+            for days, percentile, low, high, reports, within in
+            ((5, "P95", 0, 10, 12, True), (2, "P75", None, None, 0, None), (5, "P75", 0, 10, 12, True))
+        ],
     }
 
 
@@ -118,7 +148,7 @@ def sources(episode, stages, monkeypatch):
         return {"changeLogJson": {"updatedImages": [{"name": "ovn-kubernetes", "commits": [
             {"subject": "OVS change", "pullURL": "https://github.com/example/ovn-kubernetes/pull/1"}]}]}}, None
 
-    monkeypatch.setattr(w3.sippy, "_fetch_disruption_batch", fetch)
+    monkeypatch.setattr(w3.sippy, "fetch_disruption_batch", fetch)
     monkeypatch.setattr(stages.download, "process_run", artifacts)
     monkeypatch.setattr(stages.payload_prs, "load_changelog", changelog)
     return rows, requests, disruption
@@ -153,7 +183,8 @@ def test_success_compiles_evidence_without_prompts(episode, sources, tmp_path, c
         "assert request['queries'] and request['suspects']\n"
         "json.dump({'complete': True, 'matches': ["
         f"{{'key': {SYNTHETIC_TRT_KEY!r}, 'classification': 'demonstrated', 'signal': signal, "
-        "'evidence': 'Same signature and payload edge', 'accounts_for_change': True}, "
+        "'evidence': 'Same signature and payload edge', 'accounts_for_change': True, "
+        "'suspect_url': request['suspects'][0]['url']}, "
         f"{{'key': {SYNTHETIC_OCPBUGS_KEY!r}, 'classification': 'demonstrated', 'signal': 'different', "
         "'evidence': 'Same probe', 'accounts_for_change': True}]}, sys.stdout)\n")
     adapter.chmod(0o700)
@@ -199,6 +230,35 @@ def test_partial_run_budget_keeps_best_evidence(episode, stages, sources, monkey
     assert len(result["cohorts"]["after"]) > len(result["representative_prow_links"]["after"])
     assert result["known_issues"]["status"] == "unavailable"
     assert "jira_link" not in result
+
+
+def test_partial_artifact_error_is_logged_once(episode, stages, sources, monkeypatch, tmp_path):
+    process_run = stages.download.process_run
+
+    def partial(job, bid, runs_dir, gather):
+        artifacts = process_run(job, bid, runs_dir, gather)
+        if bid == "1006":
+            artifacts["error"] = "fixture download incomplete"
+        return artifacts
+
+    monkeypatch.setattr(stages.download, "process_run", partial)
+    result, _ = run_cli(episode, tmp_path)
+    assert [error for error in result["errors"] if error.startswith("run 1006:")] == [
+        "run 1006: fixture download incomplete"]
+    assert (tmp_path / "output" / "runs" / "1006" / "parsed.json").is_file()
+    assert all(not run["analyzed"] for run in result["cohorts"]["after"] if run["prow_id"] == "1006")
+
+
+@pytest.mark.parametrize("error_type", [TypeError, KeyError, AttributeError, RuntimeError])
+def test_stage_does_not_turn_programming_errors_into_operational_failures(error_type):
+    errors = []
+
+    def broken():
+        raise error_type("fixture programming error")
+
+    with pytest.raises(error_type):
+        w3.stage(w3.Budget(5, 1), errors, "fixture", broken)
+    assert errors == []
 
 
 def test_wall_clock_interrupts_artifact_work(episode, stages, sources, monkeypatch, tmp_path):
@@ -257,6 +317,27 @@ def test_census_confirms_regional_truncation(episode, monkeypatch, before_count)
     assert not errors
 
 
+@pytest.mark.parametrize("limit,expected", [(1, {"1007"}), (2, {"1001", "1007"}), (3, {"1001", "900", "1007"})])
+def test_census_small_budgets_reserve_observations(episode, monkeypatch, limit, expected):
+    normalized, onset, variants = w3.handoff.load_episode(episode)
+    rows = assessment_rows(before=2, after=6)
+    rows.append({"prow_id": "900", "job": JOB, "timestamp": timestamp(12)})
+    monkeypatch.setattr(w3.sippy, "fetch_runs", fake_census(rows, []))
+    found, _ = w3.collect_runs(normalized, [variants], onset, w3.Budget(5, limit), [], START + timedelta(days=5))
+    assert {row["prow_id"] for row in found} == expected
+
+
+def test_census_diagnostics_only_include_valid_prow_ids(episode, monkeypatch):
+    normalized, onset, variants = w3.handoff.load_episode(episode)
+    rows = [{"prow_id": "900", "job": "invalid job", "timestamp": timestamp(-1)},
+            {"prow_id": "fixture unexpected data", "job": JOB, "timestamp": timestamp(-2)}]
+    monkeypatch.setattr(w3.sippy, "fetch_runs", fake_census(rows, []))
+    errors = []
+    found, _ = w3.collect_runs(normalized, [variants], onset, w3.Budget(5, 60), errors, START + timedelta(days=5))
+    assert not found
+    assert errors == ["Sippy run census: skipped 2 malformed or out-of-window run record(s) (Prow IDs, up to five: 900)"]
+
+
 def test_measurements_bypass_disk_cache_and_keep_good_batch(episode, stages, sources, monkeypatch, tmp_path):
     def empty_cache(path):
         assert path is None
@@ -268,14 +349,14 @@ def test_measurements_bypass_disk_cache_and_keep_good_batch(episode, stages, sou
     monkeypatch.setattr(w3.sippy, "_load_cache", empty_cache)
     monkeypatch.setattr(w3.sippy, "_save_cache", unexpected_write)
     monkeypatch.setattr(w3.sippy, "DISRUPTION_BATCH_SIZE", 6)
-    fetch = w3.sippy._fetch_disruption_batch
+    fetch = w3.sippy.fetch_disruption_batch
 
     def fail_after(ids, *, follow_redirects):
         if all(int(bid) >= 1006 for bid in ids):
             raise w3.sippy.SippyError("fixture measurement failure")
         return fetch(ids, follow_redirects=follow_redirects)
 
-    monkeypatch.setattr(w3.sippy, "_fetch_disruption_batch", fail_after)
+    monkeypatch.setattr(w3.sippy, "fetch_disruption_batch", fail_after)
     result, _ = run_cli(episode, tmp_path)
     validate(result)
     assert result["budget"]["sippy_disruption_attempts"] == 2
@@ -297,7 +378,7 @@ def test_trend_deadline_keeps_measured_cohorts(episode, stages, sources, monkeyp
     monkeypatch.setattr(stages.trend, "analyze", expire)
     monkeypatch.setattr(stages.download, "process_run", unexpected_read)
     monkeypatch.setattr(stages.payload_prs, "load_changelog", unexpected_read)
-    monkeypatch.setattr(w3, "jira_matches", unexpected_read)
+    monkeypatch.setattr(w3, "read_jira_adapter", unexpected_read)
     result, _ = w3.investigate(episode, onset, variants, [variants], stages, tmp_path, None, budget,
                               jira_adapter=Path("fixture"))
     validate(result)
@@ -348,7 +429,7 @@ def test_retry_after_cannot_fit_deadline(episode, sources, monkeypatch, tmp_path
         calls.append(ids)
         raise w3.sippy.SippyError("fixture retry", status=429, retry_after=10)
 
-    monkeypatch.setattr(w3.sippy, "_fetch_disruption_batch", rate_limited)
+    monkeypatch.setattr(w3.sippy, "fetch_disruption_batch", rate_limited)
     result, _ = run_cli(episode, tmp_path, seconds=2)
     validate(result)
     assert len(calls) == 1
@@ -366,7 +447,7 @@ def test_missing_backend_or_master_update_is_not_history(episode, sources, monke
                  "master_nodes_updated": value} for bid in ids
                 for name, value in [("kube-api", "Y"), ("kube-api-new-connections", "N")]]
 
-    monkeypatch.setattr(w3.sippy, "_fetch_disruption_batch", wrong_rows)
+    monkeypatch.setattr(w3.sippy, "fetch_disruption_batch", wrong_rows)
     result, _ = run_cli(episode, tmp_path)
     validate(result)
     assert result["verdict"] == "unresolved"
@@ -379,7 +460,7 @@ def test_historical_range_requires_affirmative_scan_and_adequate_runs(episode, s
         return [{"job_run_name": bid, "backend_name": BACKEND, "disruption_seconds": 0,
                  "master_nodes_updated": "Y"} for bid in ids]
 
-    monkeypatch.setattr(w3.sippy, "_fetch_disruption_batch", stable)
+    monkeypatch.setattr(w3.sippy, "fetch_disruption_batch", stable)
     for n, asserted in enumerate((None, True)):
         case = tmp_path / str(n)
         case.mkdir()
@@ -390,17 +471,19 @@ def test_historical_range_requires_affirmative_scan_and_adequate_runs(episode, s
         assert result["verdict"] == ("within historical range" if asserted else "unresolved")
 
 
-def test_grafana_uses_public_fixture_keys_and_escapes_values(episode):
+def test_grafana_uses_established_keys_and_escapes_values(episode):
     parsed, onset, variants = w3.handoff.load_episode(episode)
-    fixture = (w3.HERE.parent.parent / "tests/test_series.py").read_text()
-    # Extract the public fixture without importing its test-only dependencies.
-    tree = ast.parse(fixture)
-    fixture_link = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
-                        and any(isinstance(t, ast.Name) and t.id == "ALERT_LINK" for t in node.targets))
-    expected = urlsplit(fixture_link)
-    actual = urlsplit(w3.handoff.grafana_link(parsed, onset))
-    assert (actual.netloc, actual.path) == (expected.netloc, expected.path)
-    assert {k: v for k, v in parse_qs(actual.query).items() if k not in ("from", "to")} == parse_qs(expected.query)
+    now = START + timedelta(days=4)
+    actual = urlsplit(w3.handoff.grafana_link(parsed, onset, now))
+    query = parse_qs(actual.query)
+    assert {k: v for k, v in query.items() if k not in ("from", "to")} == {
+        "orgId": ["1"], "var-percentile": ["P95"], "var-lookback": ["7"], "var-platform": ["azure"],
+        "var-backend": [BACKEND], "var-upgrade_type": ["micro"], "var-master_nodes_updated": ["Y"],
+        "var-architectures": ["amd64"], "var-topologies": ["ha"], "var-networks": ["ovn"],
+        "var-releases": ["5.0"],
+    }
+    assert int(query["from"][0]) == int((onset[0] - timedelta(days=14)).timestamp() * 1000)
+    assert int(query["to"][0]) == int(now.timestamp() * 1000)
     episode.update(BackendName="kube-api &%#+/()", Platform="a,b &c", OS="rhcos10")
     parsed, onset, variants = w3.handoff.load_episode(episode)
     query = parse_qs(urlsplit(w3.handoff.grafana_link(parsed, onset)).query)
@@ -426,11 +509,41 @@ def test_grafana_rule_and_derived_window_are_order_independent(episode):
     links = []
     for rules in (episode["matched_rules"], episode["matched_rules"][::-1]):
         parsed, onset, _ = w3.handoff.load_episode(dict(episode, matched_rules=rules))
-        links.append(w3.handoff.grafana_link(parsed, onset))
+        links.append(w3.handoff.grafana_link(parsed, onset, START + timedelta(days=30)))
     assert links[0] == links[1]
     query = parse_qs(urlsplit(links[0]).query)
     assert query["var-lookback"] == ["7"] and query["var-percentile"] == ["P95"]
-    assert int(query["to"][0]) - int(query["from"][0]) == 7 * 86400 * 1000
+    assert int(query["to"][0]) - int(query["from"][0]) == 35 * 86400 * 1000
+
+
+def test_series_history_needs_each_matched_lookback_and_percentile(scan_series):
+    parsed, _, _ = w3.handoff.load_episode(scan_series)
+    assert parsed["within_historical_range"] is False
+    scan_series["ranges"][1]["within"] = True
+    assert w3.handoff.load_episode(scan_series)[0]["within_historical_range"] is True
+    scan_series["ranges"].pop(1)
+    assert w3.handoff.load_episode(scan_series)[0]["within_historical_range"] is False
+
+
+def test_series_accepts_large_representable_lookbacks(scan_series):
+    scan_series["matched_rules"][1]["lookback_days"] = 120
+    parsed, onset, _ = w3.handoff.load_episode(scan_series)
+    assert onset[1] - onset[0] == timedelta(days=120)
+    assert parsed["matched_rules"][1]["lookback"] == 120
+    with pytest.raises(ValueError, match="explicit onset_window must span no more than 90 days"):
+        w3.handoff.load_episode(dict(scan_series, onset_window={
+            "start": onset[0].isoformat(), "end": onset[1].isoformat(),
+        }))
+    scan_series["matched_rules"][1]["lookback_days"] = 10**12
+    with pytest.raises(ValueError, match="lookback_days cannot be represented"):
+        w3.handoff.load_episode(scan_series)
+
+
+def test_series_accepts_distinct_named_rules_with_same_coordinates(scan_series):
+    scan_series["matched_rules"].append(dict(scan_series["matched_rules"][0], rule="fixture-another"))
+    parsed, _, _ = w3.handoff.load_episode(scan_series)
+    assert [rule["rule"] for rule in parsed["matched_rules"]] == [
+        "fixture-prev-ga", "fixture-days-ago", "fixture-another"]
 
 
 def test_analysis_uses_a_detected_transition_inside_onset(episode, stages):
@@ -472,7 +585,7 @@ def test_invalid_handoff(episode, field, value):
     ("KubeletLog during disruption (events)", "node"), ("PodLog during disruption (events)", "workloads"),
     ("EtcdLog during disruption (events)", "etcd"), ("CloudMetrics azure", None), ("kube-api", None),
 ])
-def test_suggestions_follow_mechanism(signal_name, component):
+def test_component_for_signal_maps_mechanisms_to_components(signal_name, component):
     assert w3.component_for_signal(signal_name) == component
 
 
@@ -527,7 +640,8 @@ def test_suspects_use_job_aligned_images_and_two_sided_commits(stages, monkeypat
 
     monkeypatch.setattr(stages.payload_prs, "load_changelog", changelog)
     errors = []
-    suspects = w3.find_suspects(stages, cohorts, parsed, mechanisms, "amd64", None, tmp_path, w3.Budget(5, 60), errors)
+    suspects, candidates = w3.find_suspects(stages, cohorts, parsed, mechanisms, "amd64", None, tmp_path,
+                                           w3.Budget(5, 60), errors)
     if mode == "one-sided":
         assert suspects == []
         assert errors == ["change suspects for job-b: no before component commit evidence for etcd"]
@@ -535,6 +649,28 @@ def test_suspects_use_job_aligned_images_and_two_sided_commits(stages, monkeypat
         assert [suspect["component"] for suspect in suspects] == ["etcd"]
         assert bool(suspects[0]["url"]) == (mode == "changelog")
         assert not errors
+    assert candidates == ([{"job": "job-b", "component": "etcd", "url": suspects[0]["url"]}]
+                          if mode == "changelog" else [])
+
+
+def test_one_pull_request_can_ground_multiple_changed_components(stages, monkeypatch, tmp_path):
+    job = "fixture-job"
+    cohorts = {"before": [{"job": job, "prow_id": "1", "target_payload": OLD}],
+               "after": [{"job": job, "prow_id": "2", "target_payload": NEW}]}
+    parsed = {side: {run["prow_id"]: {} for run in rows} for side, rows in cohorts.items()}
+    mechanisms = [dict(job=job, component=component) for component in ("networking", "etcd")]
+    url = "https://github.com/example/fixture-change/pull/1"
+    changelog = {"changeLogJson": {"updatedImages": [
+        dict(name=image, commits=[dict(subject="fixture change", pullURL=url)])
+        for image in ("etcd", "ovn-kubernetes", "openvswitch")
+    ]}}
+    monkeypatch.setattr(stages.payload_prs, "load_changelog", lambda *args, **kwargs: (changelog, None))
+
+    suspects, candidates = w3.find_suspects(stages, cohorts, parsed, mechanisms, "amd64", None, tmp_path,
+                                           w3.Budget(5, 2), [])
+
+    assert [suspect["url"] for suspect in suspects] == [url]
+    assert candidates == [dict(job=job, component=component, url=url) for component in ("etcd", "networking")]
 
 
 def test_suspect_deadline_keeps_completed_job(stages, monkeypatch, tmp_path):
@@ -560,14 +696,15 @@ def test_suspect_deadline_keeps_completed_job(stages, monkeypatch, tmp_path):
 
     monkeypatch.setattr(stages.payload_prs, "load_changelog", changelog)
     errors = []
-    suspects = w3.find_suspects(stages, cohorts, parsed, mechanisms, "amd64", None, tmp_path, budget, errors)
+    suspects, candidates = w3.find_suspects(stages, cohorts, parsed, mechanisms, "amd64", None, tmp_path, budget, errors)
     assert [suspect["url"] for suspect in suspects] == [pr_url]
+    assert candidates == [{"job": "job-a", "component": "networking", "url": pr_url}]
     assert calls == [(OLD, NEW), (OLD, NEW)]
     assert budget.reasons == {"time_limit"}
     assert errors == ["change suspects for job-b: wall-clock time limit reached"]
 
 
-def test_schema_rejects_unstructured_result(episode, sources, tmp_path):
+def test_schema_rejects_negative_counts_and_invalid_formats(episode, sources, tmp_path):
     result, _ = run_cli(episode, tmp_path)
     validate(result)
     invalid = copy.deepcopy(result)
@@ -578,6 +715,28 @@ def test_schema_rejects_unstructured_result(episode, sources, tmp_path):
                                       ("grafana_link", "https://example.com/not a URI", "uri")):
         with pytest.raises(ValidationError, match=f"is not a '{format_name}'"):
             validate(dict(result, **{field: value}))
+
+
+def test_finalization_restores_report_if_result_replace_fails(episode, sources, tmp_path, monkeypatch, capsys):
+    result, _ = run_cli(episode, tmp_path)
+    output = tmp_path / "output"
+    files = [output / "result.json", output / "report.md"]
+    before = [path.read_bytes() for path in files]
+    matches = tmp_path / "matches.json"
+    matches.write_text(json.dumps({"complete": True, "matches": [
+        {"key": SYNTHETIC_TRT_KEY, "classification": "demonstrated", "signal": SIGNAL,
+         "accounts_for_change": True, "suspect_url": result["suspects"][0]["url"]}]}))
+    replace = w3.os.replace
+
+    def fail_result(source, destination):
+        if destination == files[0]:
+            raise OSError("fixture result swap failure")
+        replace(source, destination)
+
+    monkeypatch.setattr(w3.os, "replace", fail_result)
+    assert w3.main(["--finalize", str(output), "--jira-matches", str(matches)]) == 1
+    assert [path.read_bytes() for path in files] == before
+    assert "Cannot write investigation output" in capsys.readouterr().err
 
 
 if __name__ == "__main__":
