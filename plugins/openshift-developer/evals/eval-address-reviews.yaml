@@ -348,3 +348,4 @@ thresholds:
     min_pass_rate: 0.80
   analysis_quality:
     min_mean: 3.5
+# NOTE: Exercised on PRs by the manifest eval-runner via evals.yaml (no behavioral change).
