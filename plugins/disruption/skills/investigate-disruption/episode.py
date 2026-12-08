@@ -60,8 +60,9 @@ def report_window(report_day, lookback):
 
 
 def dashboard_rule(episode):
-    """Choose the longest lookback, with the highest percentile on a tie."""
-    return max(episode["matched_rules"], key=lambda rule: (rule["lookback"], rule["percentile"]))
+    """Prefer non-placeholder rules, then the longest lookback and highest percentile."""
+    return max(episode["matched_rules"],
+               key=lambda rule: (not rule.get("placeholder", False), rule["lookback"], rule["percentile"]))
 
 
 def matched_rules(rules, series, report_day):

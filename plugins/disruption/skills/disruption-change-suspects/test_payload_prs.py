@@ -65,6 +65,12 @@ def test_load_changelog_caches_the_response(tmp_path):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("data", [[{}], {"changeLogJson": [1]}, {"changeLogJson": {"from": [1]}}])
+def test_load_changelog_rejects_wrong_container_shapes(data):
+    with pytest.raises(pp.ChangelogError, match="unexpected changelog"):
+        pp.load_changelog(FROM, TO, fetch=lambda url: data)
+
+
 def test_load_changelog_rejects_and_does_not_cache_an_unfinished_changelog(tmp_path):
     unfinished = {"name": TO, "changeLogJson": {}}
     with pytest.raises(pp.ChangelogError, match="not finished"):

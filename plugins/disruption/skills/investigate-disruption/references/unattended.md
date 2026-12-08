@@ -66,7 +66,8 @@ flag when present.
   no affirmative range evidence.
 - The onset is an observation interval `[start, end)` with explicit UTC offsets.
   An explicit onset spans up to 90 days and has the lag applied already. With no
-  onset, the runner derives the interval from the longest matched lookback. Midnight on
+  onset, the runner derives the interval from the longest non-placeholder
+  matched lookback, using all matches when every rule is a placeholder. Midnight on
   `report_date` is the exclusive end. A one-day value reported May 10 covers May 9.
 - Sippy receives `Upgrade` from `upgrade_type`, `NetworkStack` from `ip_mode`,
   and the other job variant keys as supplied. Commas in those job variants
@@ -140,6 +141,8 @@ replaces the Jira-derived fields, verdict and summary in both reports while
 retaining the original budget and evidence. Run finalization serially. The
 same matches can be applied again to reproduce the same reports. Keep the
 original `investigation.json` and `jira-queries.json` with the reports.
+If the result update and automatic rollback both fail, move the previous
+report from the recovery path printed by the runner back to `report.md` before retrying.
 
 This example uses a synthetic issue key.
 
@@ -164,8 +167,8 @@ Supply `job` when the signal occurs on multiple jobs. A claim can affect the
 verdict when it also sets `accounts_for_change` and names a recorded
 `suspect_url` for that job and mechanism component. Use `related` for context.
 The runner generates its evidence descriptions from these references.
-Optional free-text `evidence` is accepted for compatibility and omitted from
-both reports.
+Optional free-text `evidence` is accepted for compatibility. Both reports keep
+generated wording because caller text can contain material restricted to its source.
 
 The optional `--jira-adapter /path/to/executable` can still perform caller-owned
 read-only searches during the initial run. It reads the query JSON on stdin and
@@ -203,8 +206,8 @@ state are retained for inspection.
   measured cohorts, and no observed increase in the comparison. Missing data
   or the absence of a detected transition alone cannot establish it.
 
-The Grafana link uses the established dashboard variable names, the longest
-matched lookback and the highest percentile on a tie. The display starts
+The Grafana link uses the established dashboard variable names and the same
+rule preference as default onset, with the highest percentile on a tie. The display starts
 14 days before onset and extends through the report date or 14 days past
 onset, whichever is later. The added post-onset context stops at the current
 time. These display bounds leave the onset, census and cohort windows intact.

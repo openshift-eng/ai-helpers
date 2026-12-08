@@ -300,10 +300,10 @@ def test_documented_cli_accepts_serialized_sippy_series(invoke_cli, episode, sca
         dict(baseline="days_ago", lookback=2, percentile="P75", delta_seconds=2.1,
              rule="fixture-days-ago", threshold_seconds=1.0, hold_reports=1),
     ]
-    onset = explicit if explicit_onset else {"start": "2026-05-05T00:00:00Z", "end": "2026-05-10T00:00:00Z"}
+    onset = explicit if explicit_onset else {"start": "2026-05-08T00:00:00Z", "end": "2026-05-10T00:00:00Z"}
     assert result["windows"]["onset"] == onset
     query = parse_qs(urlsplit(result["grafana_link"]).query)
-    assert query["var-lookback"] == ["5"]
+    assert (query["var-lookback"], query["var-percentile"]) == (["2"], ["P75"])
     start_ms = int(datetime.fromisoformat(onset["start"]).timestamp() * 1000)
     end_ms = int(datetime.fromisoformat(onset["end"]).timestamp() * 1000)
     assert int(query["from"][0]) == start_ms - int(timedelta(days=14).total_seconds() * 1000)

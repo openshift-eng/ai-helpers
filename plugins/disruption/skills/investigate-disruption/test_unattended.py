@@ -473,6 +473,74 @@ def test_historical_range_requires_affirmative_scan_and_adequate_runs(episode, s
         assert result["verdict"] == ("within historical range" if asserted else "unresolved")
 
 
+def test_jira_timeout_preserves_historical_baseline(episode, sources, monkeypatch, tmp_path):
+    episode["within_historical_range"] = True
+
+    def stable(ids, **kwargs):
+        return [dict(job_run_name=bid, backend_name=BACKEND, disruption_seconds=0,
+                     master_nodes_updated="Y") for bid in ids]
+
+    def timed_out(*args):
+        w3.Budget.expire()
+
+    monkeypatch.setattr(w3.sippy, "fetch_disruption_batch", stable)
+    monkeypatch.setattr(w3, "read_jira_adapter", timed_out)
+    result, _ = run_cli(episode, tmp_path, adapter=tmp_path / "fixture")
+    validate(result)
+    assert result["verdict"] == "within historical range"
+    assert result["budget"]["exhausted"] == ["time_limit"]
+    assert result["errors"] == ["Jira read: wall-clock time limit reached"]
+    saved = json.loads((tmp_path / "output" / "investigation.json").read_text())
+    assert saved["jira_finalization"]["baseline"]["verdict"] == "within historical range"
+
+
+@pytest.mark.parametrize("bad_timeline", [None, {"items": {}}, [None],
+    [{"from": "2026-05-10T00:00:00Z", "locator": {"keys": []}}]])
+def test_malformed_timeline_excludes_only_its_run(episode, stages, sources, monkeypatch, tmp_path, bad_timeline):
+    process_run = stages.download.process_run
+
+    def malformed(job, bid, runs_dir, gather):
+        artifacts = process_run(job, bid, runs_dir, gather)
+        if bid == "1006":
+            Path(artifacts["timeline_files"][0]).write_text(json.dumps(bad_timeline))
+        return artifacts
+
+    monkeypatch.setattr(stages.download, "process_run", malformed)
+    result, report = run_cli(episode, tmp_path)
+    validate(result)
+    after = {run["prow_id"]: run for run in result["cohorts"]["after"]}
+    assert not after["1006"]["analyzed"]
+    assert any(run["analyzed"] for run in after.values())
+    assert any(error.startswith("run 1006:") and "timeline" in error for error in result["errors"])
+    assert "timeline analysis unavailable" in report
+
+
+def test_nonfinite_cloud_metrics_do_not_enter_saved_evidence(episode, stages, sources, monkeypatch, tmp_path):
+    process_run = stages.download.process_run
+
+    def with_metrics(job, bid, runs_dir, gather):
+        artifacts = process_run(job, bid, runs_dir, gather)
+        if bid == "1006":
+            timeline = Path(artifacts["timeline_files"][0])
+            items = json.loads(timeline.read_text())
+            for value in ("inf", "-inf", "nan", "72.5"):
+                items.append(item("CloudMetrics", 1, 2, {"node": "node-a"},
+                                  "Average value of %s for metric fixture metric is over the threshold" % value))
+            timeline.write_text(json.dumps(items))
+        return artifacts
+
+    def strict_json(path):
+        return json.loads(path.read_text(), parse_constant=lambda value: pytest.fail("non-finite JSON: " + value))
+
+    monkeypatch.setattr(stages.download, "process_run", with_metrics)
+    run_cli(episode, tmp_path)
+    output = tmp_path / "output"
+    saved = strict_json(output / "runs" / "1006" / "parsed.json")
+    for section in ("run_context", "concurrent_events"):
+        assert saved[section]["CloudMetrics"]["metrics"] == {"fixture metric": {"count": 1, "max_value": 72.5}}
+    strict_json(output / "investigation.json")
+
+
 def test_grafana_uses_established_keys_and_escapes_values(episode):
     parsed, onset, variants = w3.handoff.load_episode(episode)
     now = START + timedelta(days=4)
@@ -528,6 +596,29 @@ def test_series_history_needs_each_matched_lookback_and_percentile(scan_series):
     assert w3.handoff.load_episode(scan_series)[0]["within_historical_range"] is True
     scan_series["ranges"].pop(1)
     assert w3.handoff.load_episode(scan_series)[0]["within_historical_range"] is False
+
+
+@pytest.mark.parametrize("all_placeholders", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_onset_and_dashboard_prefer_non_placeholder_rules(scan_series, all_placeholders, explicit):
+    if all_placeholders:
+        scan_series["matched_rules"][1]["placeholder"] = True
+    if explicit:
+        scan_series["onset_window"] = {"start": "2026-05-08T20:00:00-04:00", "end": "2026-05-10T00:00:00Z"}
+    days, percentile = (5, "P95") if all_placeholders else (2, "P75")
+    links = []
+    for rules in (scan_series["matched_rules"], scan_series["matched_rules"][::-1]):
+        normalized, onset, _ = w3.handoff.load_episode(dict(scan_series, matched_rules=rules))
+        assert normalized["matched_rules"] == [
+            {("lookback" if key == "lookback_days" else key): value for key, value in rule.items()} for rule in rules]
+        end = START + timedelta(days=1)
+        assert onset == (end - timedelta(days=1 if explicit else days), end)
+        url = w3.handoff.grafana_link(normalized, onset, end + timedelta(days=30))
+        query = parse_qs(urlsplit(url).query)
+        assert (query["var-lookback"], query["var-percentile"]) == ([str(days)], [percentile])
+        assert int(query["from"][0]) == int((onset[0] - timedelta(days=14)).timestamp() * 1000)
+        links.append(url)
+    assert links[0] == links[1]
 
 
 def test_series_accepts_large_representable_lookbacks(scan_series):
@@ -678,7 +769,36 @@ def test_one_pull_request_can_ground_multiple_changed_components(stages, monkeyp
     assert candidates == [dict(job=job, component=component, url=url) for component in ("etcd", "networking")]
 
 
-def test_suspect_deadline_keeps_completed_job(stages, monkeypatch, tmp_path):
+def test_repository_alias_grounds_only_its_job_and_component(stages, monkeypatch, tmp_path):
+    cohorts = {side: [dict(job=job, prow_id=str(n + offset), target_payload=payload)
+                      for n, job in enumerate(("job-a", "job-b"))]
+               for side, offset, payload in (("before", 1, OLD), ("after", 3, NEW))}
+    parsed = {side: {run["prow_id"]: {} for run in rows} for side, rows in cohorts.items()}
+    mechanisms = [dict(job="job-a", component="networking", signal=SIGNAL),
+                  dict(job="job-a", component="etcd", signal="fixture etcd signal"),
+                  dict(job="job-b", component="etcd", signal="fixture etcd signal")]
+    url = "https://github.com/example/ovn-kubernetes/pull/1"
+    changelog = {"changeLogJson": {"updatedImages": [
+        dict(name="network-image", path="https://github.com/example/ovn-kubernetes/tree/abc",
+             commits=[dict(subject="fixture change", pullURL=url)])
+    ]}}
+    monkeypatch.setattr(stages.payload_prs, "load_changelog", lambda *args, **kwargs: (changelog, None))
+    monkeypatch.setattr(stages.compare, "component_versions", lambda *args: ([], []))
+    suspects, candidates = w3.find_suspects(stages, cohorts, parsed, mechanisms, "amd64", None, tmp_path,
+                                           w3.Budget(5, 4), [])
+    assert suspects == [dict(component="network-image", summary="fixture change", url=url)]
+    assert candidates == [dict(job="job-a", component="networking", url=url)]
+    request = dict(mechanisms=mechanisms, change_candidates=candidates)
+    match = dict(key=SYNTHETIC_TRT_KEY, classification="demonstrated", suspect_url=url,
+                 accounts_for_change=True)
+    for mechanism, grounded in zip(mechanisms, (True, False, False)):
+        jira, _ = w3.jira_handoff.parse_matches(dict(complete=True, matches=[
+            dict(match, job=mechanism["job"], signal=mechanism["signal"])]), request)
+        assert jira["demonstrated"][0]["accounts_for_change"] is grounded
+
+
+@pytest.mark.parametrize("failure", ["deadline", "malformed"])
+def test_suspect_lookup_keeps_completed_job(stages, monkeypatch, tmp_path, failure):
     jobs = ("job-a", "job-b", "job-c")
     cohorts = {side: [{"job": job, "prow_id": str(offset + i), "target_payload": payload}
                       for i, job in enumerate(jobs)]
@@ -689,24 +809,35 @@ def test_suspect_deadline_keeps_completed_job(stages, monkeypatch, tmp_path):
     budget = w3.Budget(5, 60)
     calls = []
     pr_url = "https://github.com/example/fixture-ovn/pull/1"
+    load_changelog = stages.payload_prs.load_changelog
 
     def changelog(before, after, *, arch, cache_dir):
         calls.append((before, after))
         if len(calls) == 2:
-            budget.deadline = 0
-            budget.expire()
-        assert len(calls) == 1, "changelog read attempted after deadline"
+            if failure == "deadline":
+                budget.deadline = 0
+                budget.expire()
+            return load_changelog(before, after, arch=arch, fetch=lambda url: [None])
+        if len(calls) == 3:
+            assert failure == "malformed", "changelog read attempted after deadline"
+            return {"changeLogJson": {"updatedImages": []}}, None
         return {"changeLogJson": {"updatedImages": [{"name": "ovn-kubernetes",
                  "commits": [{"subject": "fixture change", "pullURL": pr_url}]}]}}, None
 
     monkeypatch.setattr(stages.payload_prs, "load_changelog", changelog)
+    monkeypatch.setattr(stages.compare, "component_versions", lambda *args: ([], []))
     errors = []
     suspects, candidates = w3.find_suspects(stages, cohorts, parsed, mechanisms, "amd64", None, tmp_path, budget, errors)
     assert [suspect["url"] for suspect in suspects] == [pr_url]
     assert candidates == [{"job": "job-a", "component": "networking", "url": pr_url}]
-    assert calls == [(OLD, NEW), (OLD, NEW)]
-    assert budget.reasons == {"time_limit"}
-    assert errors == ["change suspects for job-b: wall-clock time limit reached"]
+    if failure == "deadline":
+        assert calls == [(OLD, NEW), (OLD, NEW)]
+        assert budget.reasons == {"time_limit"}
+        assert errors == ["change suspects for job-b: wall-clock time limit reached"]
+    else:
+        assert calls == [(OLD, NEW)] * 3
+        assert not budget.reasons
+        assert errors == ["change suspects for job-b: unexpected changelog response"]
 
 
 def test_schema_rejects_negative_counts_and_invalid_formats(episode, sources, tmp_path):
@@ -722,7 +853,9 @@ def test_schema_rejects_negative_counts_and_invalid_formats(episode, sources, tm
             validate(dict(result, **{field: value}))
 
 
-def test_finalization_restores_report_if_result_replace_fails(episode, sources, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_finalization_preserves_previous_report_if_result_replace_fails(
+        episode, sources, tmp_path, monkeypatch, capsys, rollback_fails):
     result, _ = run_cli(episode, tmp_path)
     output = tmp_path / "output"
     files = [output / "result.json", output / "report.md"]
@@ -736,12 +869,24 @@ def test_finalization_restores_report_if_result_replace_fails(episode, sources, 
     def fail_result(source, destination):
         if destination == files[0]:
             raise OSError("fixture result swap failure")
+        if rollback_fails and destination == files[1] and source.name != "report.md":
+            raise OSError("fixture report restore failure")
         replace(source, destination)
 
     monkeypatch.setattr(w3.os, "replace", fail_result)
     assert w3.main(["--finalize", str(output), "--jira-matches", str(matches)]) == 1
-    assert [path.read_bytes() for path in files] == before
-    assert "Cannot write investigation output" in capsys.readouterr().err
+    assert files[0].read_bytes() == before[0]
+    diagnostic = capsys.readouterr().err
+    assert "Cannot write investigation output" in diagnostic
+    backup = list(output.glob(".previous-report-*"))
+    if rollback_fails:
+        previous, = backup
+        assert previous.read_bytes() == before[1]
+        assert str(previous) in diagnostic and str(files[1]) in diagnostic
+        replace(previous, files[1])
+    else:
+        assert backup == []
+    assert files[1].read_bytes() == before[1]
 
 
 if __name__ == "__main__":

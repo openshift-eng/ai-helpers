@@ -17,6 +17,24 @@ def backend_matches_filter(backend_name, backend_filter):
     return backend_name in expand_backend_selectors(backend_filter)
 
 
+def _validate_item(item):
+    if not isinstance(item, dict):
+        raise ValueError("expected an interval object")
+    if not isinstance(item.get("from"), str):
+        raise ValueError("expected a string from timestamp")
+    if (item.get("source") == "Disruption" and "to" not in item
+            or any(field in item and not isinstance(item[field], str) for field in ("to", "source", "level"))):
+        raise ValueError("invalid interval timestamp, source, or level")
+    locator, message = item.get("locator", {}), item.get("message", {})
+    if not isinstance(locator, dict) or not isinstance(message, dict):
+        raise ValueError("expected locator and message objects")
+    keys = locator.get("keys", {})
+    if not isinstance(keys, dict) or not all(isinstance(value, str) for value in keys.values()):
+        raise ValueError("expected string locator values")
+    if any(field in message and not isinstance(message[field], str) for field in ("humanMessage", "reason")):
+        raise ValueError("expected message text")
+
+
 def load_items(paths):
     """Load and merge items from one or more timeline JSON files.
 
@@ -35,8 +53,14 @@ def load_items(paths):
             phase = "upgrade" if idx == 0 else "conformance"
         with open(path) as fh:
             data = json.load(fh)
-        items = data if isinstance(data, list) else data.get("items", [])
-        for item in items:
+        items = data.get("items", []) if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            raise ValueError("invalid timeline %s: expected an items array" % os.path.basename(path))
+        for index, item in enumerate(items):
+            try:
+                _validate_item(item)
+            except ValueError as error:
+                raise ValueError("invalid timeline %s item %d: %s" % (os.path.basename(path), index, error)) from error
             item["_phase"] = phase
             item["_source_file"] = path
         all_items.extend(items)

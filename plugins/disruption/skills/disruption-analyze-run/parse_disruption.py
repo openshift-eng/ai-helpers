@@ -33,6 +33,7 @@ RELEASE_IMAGE_* env.
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -749,6 +750,8 @@ def summarize_cloud_metrics(events):
         # "Average value of 100.00 for metric OS Disk IOPS Consumed Percentage is over the threshold of 50.00"
         try:
             value = float(msg.split("value of ")[1].split(" for")[0])
+            if not math.isfinite(value):
+                continue
             metric_name = msg.split("for metric ")[1].split(" is over")[0]
             metrics[metric_name]["count"] += 1
             if value > metrics[metric_name]["max_value"]:

@@ -423,9 +423,10 @@ def job_suspects(stages, aligned, images, arch, cache_dir, runs_dir, errors, job
                 for pr in component["prs"]:
                     url = handoff.https_link(pr["url"], "github.com")
                     image = component["component"]
-                    if url and (image, url) not in seen:
-                        seen.add((image, url))
-                        suspects.append(dict(component=image, summary=pr["title"] or url, url=url))
+                    repo = component["repo"]
+                    if url and (image, repo, url) not in seen:
+                        seen.add((image, repo, url))
+                        suspects.append(dict(component=image, repo=repo, summary=pr["title"] or url, url=url))
         except stages.payload_prs.ChangelogError as error:
             errors.append("change suspects for %s: %s" % (job, error))
     if suspects:
@@ -462,11 +463,12 @@ def find_suspects(stages, cohorts, parsed, mechanisms, arch, cache_dir, runs_dir
         matches = stage(budget, errors, "change suspects for %s" % job, job_suspects,
                         stages, aligned, images, arch, cache_dir, runs_dir, errors, job, default=[])
         for suspect in matches:
+            repo = suspect.pop("repo", "")
             key = (suspect["url"], None if suspect["url"] else suspect["component"])
             suspects.setdefault(key, suspect)
             if suspect["url"]:
                 for component in sorted(components):
-                    if suspect["component"] in COMPONENT_IMAGES[component]:
+                    if stages.payload_prs.component_matches(suspect["component"], repo, COMPONENT_IMAGES[component]):
                         url = suspect["url"]
                         change_candidates[(job, component, url)] = dict(job=job, component=component, url=url)
         if not budget.remaining():
@@ -550,6 +552,11 @@ def investigate(episode, onset, variants, combinations, stages, output, cache_di
     request["episode"] = episode
     request["cohorts"] = {side: cohorts[side] for side in SIDES}
     state.write_json_atomic(str(output / QUERY_FILE), request, indent=2)
+    if not budget.remaining():
+        budget.reasons.add("time_limit")
+    verdict, summary = verdict_for(episode, cohorts, transition, mechanisms, budget, errors)
+    baseline = dict(verdict=verdict, summary=summary, errors=errors)
+
     jira, jira_errors = jira_handoff.unavailable(), []
     if jira_adapter:
         jira, coverage_errors = stage(budget, jira_errors, "Jira read", read_jira_adapter, request, jira_adapter,
@@ -558,8 +565,6 @@ def investigate(episode, onset, variants, combinations, stages, output, cache_di
     if not budget.remaining():
         budget.reasons.add("time_limit")
 
-    verdict, summary = verdict_for(episode, cohorts, transition, mechanisms, budget, errors)
-    baseline = dict(verdict=verdict, summary=summary, errors=errors)
     components = {m["component"] for m in mechanisms}
     result = {
         "schema_version": 1,
@@ -661,21 +666,33 @@ def write_outputs(output, result, notes):
         staged = Path(directory)
         (staged / REPORT_FILE).write_text(report(result, notes), encoding="utf-8")
         state.write_json_atomic(str(staged / RESULT_FILE), result, indent=2)
-        previous_report = staged / "previous-report"
-        if report_path.exists():
-            previous_report.write_bytes(report_path.read_bytes())
-            mode = report_path.stat().st_mode & 0o777
-            previous_report.chmod(mode)
-            (staged / REPORT_FILE).chmod(mode)
-        os.replace(staged / REPORT_FILE, report_path)
+        previous_report = None
+        keep_backup = False
         try:
-            os.replace(staged / RESULT_FILE, output / RESULT_FILE)
-        except OSError:
-            if previous_report.exists():
-                os.replace(previous_report, report_path)
-            else:
-                report_path.unlink()
-            raise
+            if report_path.exists():
+                mode = report_path.stat().st_mode & 0o777
+                with tempfile.NamedTemporaryFile(dir=output, prefix=".previous-report-", delete=False) as backup:
+                    previous_report = Path(backup.name)
+                    backup.write(report_path.read_bytes())
+                previous_report.chmod(mode)
+                (staged / REPORT_FILE).chmod(mode)
+            os.replace(staged / REPORT_FILE, report_path)
+            try:
+                os.replace(staged / RESULT_FILE, output / RESULT_FILE)
+            except OSError:
+                if previous_report is None:
+                    report_path.unlink()
+                else:
+                    try:
+                        os.replace(previous_report, report_path)
+                    except OSError as error:
+                        keep_backup = True
+                        raise OSError("could not restore the previous report. Move %s to %s before retrying" %
+                                      (previous_report, report_path)) from error
+                raise
+        finally:
+            if previous_report is not None and not keep_backup:
+                previous_report.unlink(missing_ok=True)
 
 
 def investigate_from_args(args, parser):
