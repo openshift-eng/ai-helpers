@@ -18,7 +18,7 @@ openshift-developer:test-plan-to-jira
 Reads a test plan (from `openshift-developer:generate-test-plan` or a team's own format),
 works out the **concrete deliverables** it implies, compares them with the Jira work items
 that already exist under the feature, and reports each deliverable as **Tracked**,
-**Partially tracked**, or **Missing**. For every Missing deliverable it drafts a Story
+**Partially tracked**, **Needs repair**, **Missing**, or **Unknown**. For every Missing deliverable it drafts a Story
 specific enough that an engineer could pick it up without re-reading the plan.
 
 The default run is **read-only**. Nothing is written to Jira unless `--create` is passed
@@ -119,6 +119,13 @@ Gather every work item already associated with the feature:
    a recent run that search does not return yet. If one of these fetches fails, the
    inventory is incomplete.
 
+   **Known limitation:** `created.json` exists only in the checkout that ran step 7. A
+   re-run from a different checkout relies on Jira search alone, which can briefly miss
+   just-created items, so a very recent Story may appear as Missing and be drafted
+   again. When re-running elsewhere soon after `--create`, wait a few minutes first, and
+   check the approval list against recently created `test-plan-derived` items. The skill
+   does not write to the feature to close this gap, because it never edits existing items.
+
 For each item keep the key, type, status, summary, description, labels, and parent. If any
 search fails, mark the inventory **incomplete**. When the inventory is incomplete, report
 affected deliverables as **Unknown** rather than Missing, and refuse `--create`.
@@ -131,6 +138,7 @@ For each deliverable, decide from the existing items' summaries and descriptions
 |---|---|
 | **Tracked** | An item clearly covers the deliverable's scope and done condition. A `[test-plan-to-jira]` marker is a fast path only when its `feature=` equals the requested feature key and its `item=` equals this deliverable's slug. |
 | **Partially tracked** | An item covers part of it, e.g. the rollback scenario but not the RHEL 10 variant, or the unit test but not the CI wiring. Name the item and the missing part. Do not edit it. |
+| **Needs repair** | An item created by this skill for this deliverable (marker match, or a `created.json` entry for this slug) exists, but its parent is not one of the feature's engineering Epics (as defined in step 7), or its type differs from the `type` recorded for its key in `created.json`. Report the key and what to fix. Never draft a new item for it, so a re-run cannot create a duplicate. |
 | **Missing** | No item covers it. |
 | **Unknown** | The inventory is incomplete (see Step 3). |
 
@@ -169,9 +177,9 @@ Plan: <link or path> @ <revision>
 Work items found: <N> (<inventory complete | incomplete>)
 
 ## Summary
-| Tracked | Partially tracked | Missing | Unknown |
-|---|---|---|---|
-| N | N | N | N |
+| Tracked | Partially tracked | Needs repair | Missing | Unknown |
+|---|---|---|---|---|
+| N | N | N | N | N |
 
 ## Deliverables
 | # | Deliverable | Plan scenarios | Status | Jira |
@@ -239,12 +247,14 @@ Omit empty sections. Then offer `--create` if there are Missing deliverables.
    - a final description line:
      `[test-plan-to-jira] feature=<FEATURE_KEY> item=<slug> plan-rev=<revision>`
    - Never set `fixVersions`.
-5. As soon as creation returns a key, append `{key, slug, parent, status: "unverified"}`
-   to `.work/test-plan-to-jira/<FEATURE_KEY>/created.json`, before any other call. Then
-   read the issue back and confirm its type and parent match the request, and update
-   that entry's `status`:
-   - `verified` — type and parent match; report the key as created.
-   - `wrong-parent` — report the key as needing its parent fixed by hand.
+5. As soon as creation returns a key, append
+   `{key, slug, parent, type, status: "unverified"}` to
+   `.work/test-plan-to-jira/<FEATURE_KEY>/created.json`, before any other call. Then
+   read the issue back, compare its parent and type with the request, and update that
+   entry's `status`:
+   - `verified` — parent and type both match; report the key as created.
+   - `mismatch` — record which differ in `mismatch` (`["parent"]`, `["type"]`, or both)
+     and report the key with the expected and actual values, for a fix by hand.
    - leave `unverified` if the read-back fails; report the key as created but unconfirmed.
    Never claim success without a `verified` read-back. Keep every entry whatever its
    status: step 3 fetches all of them. On a per-item error, record it and continue.
@@ -284,8 +294,8 @@ for a human to apply.
 - One deliverable is one reviewable change. Never one work item per scenario category.
 - Every draft names its behavior or artifact, target path, and observable done
   condition, and passes `lint_work_items.py`.
-- Re-running after creation must report those deliverables as Tracked and draft nothing
-  new for them.
+- Re-running after creation must report those deliverables as Tracked (or Needs repair
+  if the item is misplaced) and draft nothing new for them.
 - Never create Epics, and never edit or close existing items.
 
 ## See Also
