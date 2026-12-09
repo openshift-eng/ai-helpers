@@ -159,6 +159,7 @@ source "$RUN_DIR/run-env"
     || fail "commit_id does not match pinned SHA"
   # 4. The authenticated user has no existing PENDING review on this PR.
   ME=$(gh api user --jq '.login') || fail "could not resolve gh user"
+  [ -n "$ME" ] || fail "gh user lookup returned an empty login"
   EXISTING=$(gh api --paginate "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews" \
     --jq ".[] | select(.state == \"PENDING\" and .user.login == \"$ME\") | .id") \
     || fail "could not list existing reviews"
@@ -237,7 +238,8 @@ verification step — do **not** create again:
 ```bash
 RUN_DIR='<the exact RUN_DIR printed above>'
 source "$RUN_DIR/run-env"
-ME=$(gh api user --jq '.login')
+ME=$(gh api user --jq '.login') || { echo "Identity lookup failed; matching-review result is unresolved" >&2; exit 1; }
+[ -n "$ME" ] || { echo "Identity lookup returned an empty login; matching-review result is unresolved" >&2; exit 1; }
 REVIEW_RUN_MARKER=$(cat "$TOKEN_FILE") || { echo "Could not read review run marker" >&2; exit 1; }
 [ -n "$REVIEW_RUN_MARKER" ] || { echo "Review run marker is empty" >&2; exit 1; }
 if ! gh api --paginate \
@@ -331,17 +333,29 @@ Commands:
 
 On "submit":
 ```bash
+RUN_DIR='<the exact RUN_DIR printed above>'
+source "$RUN_DIR/run-env"
+REVIEW_ID=$(jq -r '.id' "$RESPONSE_FILE")
+[[ "$REVIEW_ID" =~ ^[0-9]+$ ]] || { echo "Verified response has no numeric review ID" >&2; exit 1; }
 gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews/$REVIEW_ID/events" \
   --method POST -f event="COMMENT"
 ```
 
 On "request changes":
 ```bash
+RUN_DIR='<the exact RUN_DIR printed above>'
+source "$RUN_DIR/run-env"
+REVIEW_ID=$(jq -r '.id' "$RESPONSE_FILE")
+[[ "$REVIEW_ID" =~ ^[0-9]+$ ]] || { echo "Verified response has no numeric review ID" >&2; exit 1; }
 gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews/$REVIEW_ID/events" \
   --method POST -f event="REQUEST_CHANGES"
 ```
 
 On "drop":
 ```bash
+RUN_DIR='<the exact RUN_DIR printed above>'
+source "$RUN_DIR/run-env"
+REVIEW_ID=$(jq -r '.id' "$RESPONSE_FILE")
+[[ "$REVIEW_ID" =~ ^[0-9]+$ ]] || { echo "Verified response has no numeric review ID" >&2; exit 1; }
 gh api -X DELETE "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews/$REVIEW_ID"
 ```
