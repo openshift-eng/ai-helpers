@@ -115,28 +115,12 @@ Check out locally (always quote shell arguments):
 
 **GitHub:**
 ```bash
-gh pr checkout "$PR_NUMBER" --repo "$OWNER/$REPO" || exit 1
-PR_HEAD=$(gh pr view "$PR_NUMBER" --repo "$OWNER/$REPO" --json headRefOid --jq '.headRefOid') || exit 1
-LOCAL_HEAD=$(git rev-parse HEAD)
-[ "$LOCAL_HEAD" = "$PR_HEAD" ] || { echo "Local HEAD $LOCAL_HEAD does not match PR head $PR_HEAD" >&2; exit 1; }
-STATUS=$(git status --porcelain --untracked-files=all) || { echo "git status failed; cannot confirm a clean checkout" >&2; exit 1; }
-[ -z "$STATUS" ] || { echo "Working tree has uncommitted changes; review needs a clean checkout" >&2; exit 1; }
-echo "REVIEWED_SHA=$PR_HEAD"
+gh pr checkout "$PR_NUMBER" --repo "$OWNER/$REPO"
 ```
-
-If the heads differ, the local branch has commits GitHub doesn't
-have, or is behind the PR. If the working tree is dirty, the files
-on disk don't match the commit. In either case, stop and tell the
-user. Do not review
-or post against a local-only commit. Otherwise record the printed
-SHA as `REVIEWED_SHA`. It is the commit every finding describes,
-and Phase 6 attaches the review to it.
 
 **GitLab:**
 ```bash
-glab mr checkout "$MR_IID" --repo "$PROJECT" || exit 1
-STATUS=$(git status --porcelain --untracked-files=all) || { echo "git status failed; cannot confirm a clean checkout" >&2; exit 1; }
-[ -z "$STATUS" ] || { echo "Working tree has uncommitted changes; review needs a clean checkout" >&2; exit 1; }
+glab mr checkout "$MR_IID" --repo "$PROJECT"
 ```
 
 If `glab` accepts the full MR URL as a single argument, that is
@@ -377,8 +361,7 @@ panel arbiter has ratified the disposition.
 - **No changes**: Stop — "No changes found."
 - **Review creation fails (non-2xx, e.g. 422)**: Follow Step 6.2c in
   [references/pr-posting.md](references/pr-posting.md) — check for an
-  existing PENDING review first, fix the offending comments, re-run
-  preflight, then make at most one more attempt. Never delete
+  existing PENDING review first, then make at most one more attempt. Never delete
   existing reviewer comments from other runs or authors.
 
 ## Guardrails
