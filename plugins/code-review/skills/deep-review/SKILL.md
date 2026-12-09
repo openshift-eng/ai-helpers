@@ -119,11 +119,14 @@ gh pr checkout "$PR_NUMBER" --repo "$OWNER/$REPO" || exit 1
 PR_HEAD=$(gh pr view "$PR_NUMBER" --repo "$OWNER/$REPO" --json headRefOid --jq '.headRefOid') || exit 1
 LOCAL_HEAD=$(git rev-parse HEAD)
 [ "$LOCAL_HEAD" = "$PR_HEAD" ] || { echo "Local HEAD $LOCAL_HEAD does not match PR head $PR_HEAD" >&2; exit 1; }
+[ -z "$(git status --porcelain)" ] || { echo "Working tree has uncommitted changes; review needs a clean checkout" >&2; exit 1; }
 echo "REVIEWED_SHA=$PR_HEAD"
 ```
 
 If the heads differ, the local branch has commits GitHub doesn't
-have, or is behind the PR. Stop and tell the user. Do not review
+have, or is behind the PR. If the working tree is dirty, the files
+on disk don't match the commit. In either case, stop and tell the
+user. Do not review
 or post against a local-only commit. Otherwise record the printed
 SHA as `REVIEWED_SHA`. It is the commit every finding describes,
 and Phase 6 attaches the review to it.
