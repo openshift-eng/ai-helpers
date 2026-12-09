@@ -119,7 +119,7 @@ gh pr checkout "$PR_NUMBER" --repo "$OWNER/$REPO" || exit 1
 PR_HEAD=$(gh pr view "$PR_NUMBER" --repo "$OWNER/$REPO" --json headRefOid --jq '.headRefOid') || exit 1
 LOCAL_HEAD=$(git rev-parse HEAD)
 [ "$LOCAL_HEAD" = "$PR_HEAD" ] || { echo "Local HEAD $LOCAL_HEAD does not match PR head $PR_HEAD" >&2; exit 1; }
-[ -z "$(git status --porcelain)" ] || { echo "Working tree has uncommitted changes; review needs a clean checkout" >&2; exit 1; }
+[ -z "$(git status --porcelain --untracked-files=all)" ] || { echo "Working tree has uncommitted changes; review needs a clean checkout" >&2; exit 1; }
 echo "REVIEWED_SHA=$PR_HEAD"
 ```
 
@@ -133,7 +133,8 @@ and Phase 6 attaches the review to it.
 
 **GitLab:**
 ```bash
-glab mr checkout "$MR_IID" --repo "$PROJECT"
+glab mr checkout "$MR_IID" --repo "$PROJECT" || exit 1
+[ -z "$(git status --porcelain --untracked-files=all)" ] || { echo "Working tree has uncommitted changes; review needs a clean checkout" >&2; exit 1; }
 ```
 
 If `glab` accepts the full MR URL as a single argument, that is
