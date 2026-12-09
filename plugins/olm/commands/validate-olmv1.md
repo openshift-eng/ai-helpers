@@ -59,11 +59,11 @@ running it, and only run it against a disposable cluster.
      rejected changes.
    - `INFO`, `INCONCLUSIVE`, `SKIPPED` and `MANUAL` rows are not failures; explain what would be
      needed to exercise them.
-   - For each `FAIL`, read the diagnostics the script saved before teardown under
-     `<evidence-dir>/diagnostics/<check>/` (failed extension and `ClusterObjectSet` YAML,
-     events, operator pod logs from the install namespace). Gather anything additional before
-     cleanup. Explain the likely cause and whether it is an OLMv1 bug, a bundle problem or a
-     test-environment issue.
+   - For each `FAIL`, check `<evidence-dir>/diagnostics/<check>/` for the checks that capture
+     snapshots before teardown (002, 003, 020, 025; failed extension and `ClusterObjectSet`
+     YAML, events, operator pod logs from the install namespace). For other FAIL rows, gather
+     diagnostics before cleanup. Explain the likely cause and whether it is an OLMv1 bug, a
+     bundle problem or a test-environment issue.
    - Note whether the operator has a profile. Without one, operand behaviour is unverified;
      offer to create a profile (`skills/validate-olmv1/profile-example/`) for a stronger run.
 
@@ -115,7 +115,8 @@ running it, and only run it against a disposable cluster.
 - Requires `oc`, `jq` and `curl`, cluster-admin access, and OLMv1 (`ClusterExtension` API).
 - The migration checks (023-026) build `migrate-operators-v0-to-v1` from
   [operator-framework/olm-0to1](https://github.com/operator-framework/olm-0to1) (HEAD of
-  `main`); this needs `git` and a recent Go toolchain, otherwise those checks are `BLOCKED`.
+  `main`); this needs `git`, a recent Go toolchain and `make`, otherwise those checks are
+  `BLOCKED`.
 - The console checks (011-013) are manual; the command installs the operator, prints the URLs
   and what to look for, then uninstalls it (or leaves it installed when run non-interactively).
 - Evidence is kept under `./olmv1-evidence/<timestamp>/` unless `--evidence-dir` is passed.

@@ -49,11 +49,37 @@ minor_of() { local v=${1#v}; cut -d. -f1,2 <<<"$v"; }
 # prerelease (1.2.0-rc.1) sorts before its release (1.2.0).
 _semver_cmp() { # a b -> -1 | 0 | 1
     awk -v A="${1#v}" -v B="${2#v}" '
-        function core(s,  n, p) { n = split(s, p, "-"); return p[1] }
+        function stripbuild(s) { sub(/\+.*/, "", s); return s }
+        function core(s,  n, p) { s = stripbuild(s); n = split(s, p, "-"); return p[1] }
         function pre(s,  n, p, r, i) {
-            n = split(s, p, "-"); r = ""
+            s = stripbuild(s); n = split(s, p, "-"); r = ""
             for (i = 2; i <= n; i++) r = r (i > 2 ? "-" : "") p[i]
             return r
+        }
+        # Dot-separated prerelease identifiers per SemVer precedence: numeric
+        # identifiers compare numerically and sort before alphanumeric ones;
+        # alphanumeric identifiers compare ASCII-lexically; a longer set of
+        # identifiers wins when all preceding ones are equal.
+        function cmppre(x, y,  a, b, n, m, i, xi, yi, s, t, d) {
+            n = split(x, a, "."); m = split(y, b, ".")
+            for (i = 1; i <= n || i <= m; i++) {
+                if (i > n) return -1
+                if (i > m) return 1
+                s = a[i]; t = b[i]
+                xi = (s ~ /^[0-9]+$/); yi = (t ~ /^[0-9]+$/)
+                if (xi && yi) {
+                    d = s + 0 - (t + 0)
+                    if (d < 0) return -1
+                    if (d > 0) return 1
+                } else if (xi) {
+                    return -1
+                } else if (yi) {
+                    return 1
+                } else if (s != t) {
+                    return (s < t ? -1 : 1)
+                }
+            }
+            return 0
         }
         function cmpcore(x, y,  a, b, n, m, i, d) {
             n = split(x, a, "."); m = split(y, b, ".")
@@ -70,8 +96,8 @@ _semver_cmp() { # a b -> -1 | 0 | 1
             pa = pre(A); pb = pre(B)
             if (pa == pb) print 0
             else if (pa == "") print 1       # release sorts after any prerelease
-            else if (pb == "") print -1       # prerelease sorts before its release
-            else print (pa < pb ? -1 : (pa > pb ? 1 : 0))
+            else if (pb == "") print -1      # prerelease sorts before its release
+            else print cmppre(pa, pb)
         }'
 }
 version_ge() { [[ $(_semver_cmp "$1" "$2") -ge 0 ]]; }
@@ -282,20 +308,36 @@ install_namespace() { # [ce-name]
 
 # CRDs the operator owns, cached in the evidence dir. Only the tested
 # extension's ClusterObjectSets are read, so CRDs of a preinstalled dependency
-# operator are never mistaken for (and deleted as) this package's.
+# operator are never mistaken for (and deleted as) this package's. The
+# evidence directory is per-run and records one package on one cluster; when
+# it is reused (e.g. for --phase cleanup after the extension is gone),
+# previously attributed entries are retained so ownership is not lost, and
+# only positively attributed discoveries are added.
 capture_owned_crds() {
-    local out="${EVIDENCE_DIR}/owned-crds.txt"
-    cos_object_rows "$CE_NAME" | awk -F'\t' '$1 ~ /^customresourcedefinitions?$/{print $3}' | sort -u >"$out"
-    if [[ ! -s $out ]]; then
+    local out="${EVIDENCE_DIR}/owned-crds.txt" discovered
+    discovered=$(cos_object_rows "$CE_NAME" | awk -F'\t' '$1 ~ /^customresourcedefinitions?$/{print $3}' | sort -u)
+    if [[ -z $discovered ]]; then
         # OLMv0 fallback: CRDs declared owned by a CSV for this package.
-        oc get csv -A -o json 2>/dev/null \
+        discovered=$(oc get csv -A -o json 2>/dev/null \
             | jq -r --arg p "$PKG" '.items[]|select(.metadata.name|startswith($p+"."))|.spec.customresourcedefinitions.owned[]?.name' \
-            | sort -u >"$out"
+            | sort -u)
     fi
-    if [[ ! -s $out && -f ${EVIDENCE_DIR}/crd-baseline.txt ]]; then
-        # Last resort: CRDs that appeared since the baseline snapshot.
-        diff_crds | sed 's|^[^/]*/||' | sort -u >"$out"
+    if [[ -s $out ]]; then
+        # Retain previously attributed entries; discovery may find nothing once
+        # the extension and CSV are gone, but the saved ownership record is
+        # still needed to clean up the operator's CRDs.
+        discovered=$(printf '%s\n%s\n' "$discovered" "$(cat "$out")" | sed '/^$/d' | sort -u)
     fi
+    if [[ -z $discovered ]]; then
+        # Do NOT fall back to the cluster-wide CRD diff: an addition since the
+        # baseline is not proof of ownership and must never feed the deletion
+        # list. Report unattributed additions instead.
+        diff_crds | sed 's|^[^/]*/||' | sort -u >"${EVIDENCE_DIR}/unattributed-crds.txt"
+        if [[ -s ${EVIDENCE_DIR}/unattributed-crds.txt ]]; then
+            warn "CRDs appeared since the baseline but cannot be attributed to ${PKG} - not treating them as operator-owned (see unattributed-crds.txt)"
+        fi
+    fi
+    printf '%s\n' "$discovered" | sed '/^$/d' >"$out"
     log "operator CRDs: $(tr '\n' ' ' <"$out")"
 }
 
@@ -376,6 +418,40 @@ release_orphaned_finalizers() {
     strip_operand_finalizers
 }
 
+# Delete exactly the objects recorded in a backup dir (as produced by
+# backup_operand_crs). Unlike delete_operand_crs --all, this cannot remove
+# CRs that were created after the backup was taken.
+delete_backed_up_operand_crs() { # dir [attempts] [wait-seconds]
+    local dir=$1 attempt f crd obj kind name ns rc
+    for attempt in $(seq 1 "${2:-2}"); do
+        for f in "$dir"/*.json; do
+            [[ -f $f ]] || continue
+            crd=${f##*/}; crd=${crd%.json}
+            while IFS= read -r obj; do
+                [[ -z $obj ]] && continue
+                name=$(jq -r '.metadata.name' <<<"$obj"); ns=$(jq -r '.metadata.namespace // ""' <<<"$obj")
+                oc delete "$crd" "$name" ${ns:+-n "$ns"} --ignore-not-found --wait --timeout="${3:-90}s" >&2 || true
+            done < <(jq -c '.[]' "$f" 2>/dev/null)
+        done
+        rc=0
+        for f in "$dir"/*.json; do
+            [[ -f $f ]] || continue
+            crd=${f##*/}; crd=${crd%.json}
+            while IFS= read -r obj; do
+                [[ -z $obj ]] && continue
+                kind=$(jq -r '.kind' <<<"$obj"); name=$(jq -r '.metadata.name' <<<"$obj"); ns=$(jq -r '.metadata.namespace // ""' <<<"$obj")
+                if oc get "$kind" "$name" ${ns:+-n "$ns"} >/dev/null 2>&1; then
+                    warn "backed-up operand CR ${kind} ${ns}/${name} still present"
+                    rc=1
+                fi
+            done < <(jq -c '.[]' "$f" 2>/dev/null)
+        done
+        ((rc == 0)) && return 0
+        sleep 5
+    done
+    return 1
+}
+
 # Back up every operand CR of every owned CRD. Fails when any CRD cannot be
 # read or written, so callers can refuse destructive steps that would delete
 # objects without a recoverable backup.
@@ -395,7 +471,12 @@ backup_operand_crs() { # dir
             rc=1
             continue
         fi
-        mv "$tmp" "${dir}/${crd}.json"
+        if ! mv "$tmp" "${dir}/${crd}.json"; then
+            warn "could not write backup for ${crd} CRs to ${dir}"
+            rm -f "$tmp"
+            rc=1
+            continue
+        fi
         log "backed up $(jq 'length' "${dir}/${crd}.json" 2>/dev/null) ${crd} object(s)"
     done < <(owned_crds)
     return $rc
@@ -407,6 +488,11 @@ restore_operand_crs() { # dir
     local dir=$1 f obj kind name ns rc=0
     for f in "$dir"/*.json; do
         [[ -f $f ]] || continue
+        if ! jq -e 'type == "array"' "$f" >/dev/null 2>&1; then
+            warn "backup file ${f} is missing or not a valid JSON array - refusing to restore from it"
+            rc=1
+            continue
+        fi
         while IFS= read -r obj; do
             [[ -z $obj ]] && continue
             if ! printf '%s\n' "$obj" | oc apply -f - >&2; then
@@ -538,12 +624,23 @@ EOF
     wait_csv_succeeded 600
 }
 
-# Wait for the CSV that provides $VERSION, print its name.
+# Name of the CSV the test Subscription is installing (installedCSV, falling
+# back to currentCSV and then to the requested startingCSV). Scoping the wait
+# to the Subscription keeps a preinstalled dependency's CSV at the same
+# version from satisfying the wait.
+subscribed_csv() {
+    local csv
+    csv=$(oc get subscription "$PKG" -n "$NS" -o jsonpath='{.status.installedCSV}' 2>/dev/null)
+    [[ -z $csv ]] && csv=$(oc get subscription "$PKG" -n "$NS" -o jsonpath='{.status.currentCSV}' 2>/dev/null)
+    [[ -z $csv ]] && csv=$(bundle_name_for_version "$VERSION")
+    printf '%s\n' "$csv"
+}
+
+# Wait for the CSV the test Subscription installs, print its name.
 wait_csv_succeeded() { # [timeout-seconds]
     local timeout=${1:-600} csv
     for _ in $(seq 1 $((timeout / 6))); do
-        csv=$(oc get csv -n "$NS" -o json 2>/dev/null \
-            | jq -r --arg v "$VERSION" '.items[]|select(.spec.version==$v)|.metadata.name' | head -1)
+        csv=$(subscribed_csv)
         if [[ -n $csv && $(oc get csv "$csv" -n "$NS" -o jsonpath='{.status.phase}' 2>/dev/null) == Succeeded ]]; then
             printf '%s\n' "$csv"
             return 0

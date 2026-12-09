@@ -41,8 +41,8 @@ Do **not** use it for day-2 operator management on a shared cluster (`/olm:insta
   `--phase cleanup` first.
 - For `--phase migration`: an operator that is also published for OLMv0 in the configured
   `CatalogSource`.
-- For the migration CLI checks (023-026): `git` and a recent Go toolchain. The skill builds
-  `migrate-operators-v0-to-v1` from HEAD of
+- For the migration CLI checks (023-026): `git`, a recent Go toolchain and `make`. The skill
+  builds `migrate-operators-v0-to-v1` from HEAD of
   [operator-framework/olm-0to1](https://github.com/operator-framework/olm-0to1); without them
   those checks are recorded as `BLOCKED`.
 - A disposable cluster. Cluster-bot style clusters expire; phases are independent, so just
@@ -141,7 +141,7 @@ or notes that no `verify.sh` was available.
 | 020 | Post-upgrade health | operator deployments ready; profile `verify.sh` passes when supplied (otherwise operand verification is reported as unavailable) |
 | 021 | Manual OLMv0 → OLMv1 migration | direct `ClusterExtension` creation collides with OLMv0 leftovers; deleting reported collisions converges to `Installed`, operand CRs restored from a verified backup |
 | 022 | Post-migration operand | operand CRs restored and verified present, profile `verify.sh` passes when supplied |
-| 023-026 | olm-0to1 `migrate-operators-v0-to-v1` (built from HEAD of `main`): `check`, `convert --dry-run`, `convert`, post-convert health | `check` reports ready; dry-run and convert succeed; `ClusterExtension` `Installed`, operator ready, operand CRs preserved. `BLOCKED` when the CLI cannot be built |
+| 023-026 | olm-0to1 `migrate-operators-v0-to-v1` (built from HEAD of `main`): `check`, `convert --dry-run`, `convert`, post-convert health | `check` reports the subscription `Eligible`; dry-run and convert succeed; `ClusterExtension` `Installed`, operator ready, every pre-migration operand CR still present. `BLOCKED` when the CLI cannot be built |
 | 027 | AllNamespaces install | no `OperatorGroup`, no `olm.targetNamespaces` |
 | 028 | `ClusterExtension.spec.namespace` | matches the OLMv0 namespace |
 
@@ -154,10 +154,11 @@ or notes that no `verify.sh` was available.
   be exercised (for example `Strict` with a compatible CRD) or reality differed from the
   assumption and was recorded.
 - **`SKIPPED`/`MANUAL`** rows need a human or a profile hook.
-- When a check fails, read the diagnostics the script saves automatically before teardown
-  (failed extension and `ClusterObjectSet` YAML, events, operator pod logs from the install
-  namespace) under `<evidence-dir>/diagnostics/`. The evidence directory also keeps `run.log`
-  and `results.tsv`; gather anything additional before cleanup.
+- When a check fails, read the diagnostics the script saves automatically before teardown under
+  `<evidence-dir>/diagnostics/` for the checks that capture them (002, 003, 020, 025; failed
+  extension and `ClusterObjectSet` YAML, events, operator pod logs from the install namespace).
+  Other FAIL rows do not snapshot state; the evidence directory keeps `run.log` and `results.tsv`,
+  and `olm-0to1-*.txt` for the migration CLI checks. Gather anything additional before cleanup.
 
 ## Outputs
 
@@ -186,6 +187,8 @@ reported, never deleted.
 - Console checks (011-013) are manual by design. `--phase console` installs the operator
   first and uninstalls it after you confirm (interactive); run non-interactively or with `-y`
   it leaves the operator installed for later inspection — clean up with `--phase cleanup`.
+  In a full `all` run an interactive session pauses for the checks; a non-interactive full
+  run records 011-013 as SKIPPED rather than printing URLs for an already-removed extension.
 - The olm-0to1 migration CLI is built from HEAD of `main` and is itself evolving; a failure
   in 023-026 may reflect the tool rather than the operator. The manual migration path
   (021/022) runs independently of it.

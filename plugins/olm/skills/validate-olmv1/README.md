@@ -24,8 +24,8 @@ operand checks are added through an optional profile.
 ## Prerequisites
 
 - `oc`, `jq`, `curl`
-- `git` and a recent Go toolchain for the olm-0to1 migration CLI checks (optional; without
-  them those checks are `BLOCKED`)
+- `git`, a recent Go toolchain and `make` for the olm-0to1 migration CLI checks (optional;
+  without them those checks are `BLOCKED`)
 - Cluster-admin access to a throwaway cluster with OLMv1 enabled (`ClusterExtension` API)
 - The operator must not already be installed (run `--phase cleanup` first if needed)
 

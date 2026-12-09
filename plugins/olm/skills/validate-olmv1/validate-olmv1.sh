@@ -102,6 +102,26 @@ resolve_versions() {
     log "package=${PKG} catalog=${CATALOG} target=${VERSION} from=${FROM_VERSION:-<none>} in-graph=${IN_GRAPH_VERSION:-<none>} channel=${CHANNEL:-<none>} ns=${NS}"
 }
 
+# Die when the package is already installed (ClusterExtension, Subscription or
+# CSV). Used by the phases that create resources, so a direct invocation
+# cannot silently modify an existing install.
+existing_install_guard() {
+    if oc get clusterextension -o json 2>/dev/null | jq -e --arg p "$PKG" '.items[]|select(.spec.source.catalog.packageName==$p or .metadata.name==$p)' >/dev/null \
+        || oc get subscription -A -o json 2>/dev/null | jq -e --arg p "$PKG" '.items[]|select(.spec.name==$p)' >/dev/null \
+        || oc get csv -A -o json 2>/dev/null | jq -e --arg p "$PKG" '.items[]|select(.metadata.name|startswith($p+"."))' >/dev/null; then
+        die "an existing install of ${PKG} was found (ClusterExtension, Subscription or CSV) - run on a clean cluster or use --phase cleanup first"
+    fi
+}
+
+# Confirm a destructive run unless -y was passed. -y skips only this prompt,
+# never the existing-install check.
+confirm_destructive() {
+    if ! $ASSUME_YES && [[ -t 0 ]]; then
+        read -r -p "This is DESTRUCTIVE (installs/uninstalls ${PKG}, deletes ${NS}). Proceed? [y/N] " a
+        [[ $a == [yY]* ]] || die "aborted"
+    fi
+}
+
 # ================= preflight =================
 phase_preflight() {
     require_cmds oc jq curl
@@ -119,17 +139,10 @@ phase_preflight() {
     # upgrade/migration purge leftovers after preflight, so only guard the
     # phases that assume an empty cluster.
     if [[ $PHASE == install || $PHASE == all || $PHASE == preflight ]]; then
-        if oc get clusterextension -o json 2>/dev/null | jq -e --arg p "$PKG" '.items[]|select(.spec.source.catalog.packageName==$p)' >/dev/null \
-            || oc get subscription -A -o json 2>/dev/null | jq -e --arg p "$PKG" '.items[]|select(.spec.name==$p)' >/dev/null \
-            || oc get csv -A -o json 2>/dev/null | jq -e --arg p "$PKG" '.items[]|select(.metadata.name|startswith($p+"."))' >/dev/null; then
-            die "an existing install of ${PKG} was found (ClusterExtension, Subscription or CSV) - run on a clean cluster or use --phase cleanup first"
-        fi
+        existing_install_guard
     fi
     [[ -f ${EVIDENCE_DIR}/crd-baseline.txt ]] || oc get crd -o name 2>/dev/null | sort -u >"${EVIDENCE_DIR}/crd-baseline.txt"
-    if ! $ASSUME_YES && [[ -t 0 ]]; then
-        read -r -p "This is DESTRUCTIVE (installs/uninstalls ${PKG}, deletes ${NS}). Proceed? [y/N] " a
-        [[ $a == [yY]* ]] || die "aborted"
-    fi
+    confirm_destructive
 }
 
 # ================= catalog inspection =================
@@ -376,6 +389,12 @@ EOF
 # ================= console: OLMV1-011..013 (manual) =================
 phase_console() {
     local url
+    if [[ $PHASE == console ]]; then
+        # Standalone run: guard before the first write, like the other
+        # phases. -y skips only the confirmation prompt.
+        existing_install_guard
+        confirm_destructive
+    fi
     # Install first so the console views have something to show; without an
     # installed extension the checks cannot be performed.
     oc create ns "$NS" --dry-run=client -o yaml | oc apply -f - >&2
@@ -390,17 +409,27 @@ phase_console() {
     log "  011  ${url}/k8s/cluster/olm.operatorframework.io~v1~ClusterExtension"
     log "  012  open ${CE_NAME}: expect Installed=True and Progressing=True/Succeeded (NOT False), plus version and namespace ${NS}"
     log "  013  ${url}/k8s/cluster/olm.operatorframework.io~v1~ClusterCatalog"
-    record OLMV1-011..013 MANUAL "console URLs printed in run.log; ${CE_NAME} installed in ${NS} for the checks"
-    if [[ $PHASE == console && -t 0 && $ASSUME_YES == false ]]; then
-        read -r -p "Inspect the console now, then press Enter to uninstall (Ctrl+C to leave it installed) " _
+    if [[ $PHASE == console ]]; then
+        record OLMV1-011..013 MANUAL "console URLs printed in run.log; ${CE_NAME} installed in ${NS} for the checks"
+        if [[ -t 0 && $ASSUME_YES == false ]]; then
+            read -r -p "Inspect the console now, then press Enter to uninstall (Ctrl+C to leave it installed) " _
+            safe_uninstall "$CE_NAME"
+            purge_leftovers
+        else
+            # Non-interactive (or -y): leave it installed so a human can still do
+            # the checks; --phase cleanup removes it afterwards.
+            warn "leaving ${CE_NAME} installed for the manual console checks - run --phase cleanup when done"
+        fi
+    elif [[ $PHASE == all && -t 0 && $ASSUME_YES == false ]]; then
+        # Interactive full run: pause so the checks can actually be performed.
+        record OLMV1-011..013 MANUAL "console URLs printed in run.log; inspect now; ${CE_NAME} installed in ${NS}"
+        read -r -p "Inspect the console now, then press Enter to continue (Ctrl+C to leave it installed) " _
         safe_uninstall "$CE_NAME"
         purge_leftovers
-    elif [[ $PHASE == console ]]; then
-        # Non-interactive (or -y): leave it installed so a human can still do
-        # the checks; --phase cleanup removes it afterwards.
-        warn "leaving ${CE_NAME} installed for the manual console checks - run --phase cleanup when done"
     else
-        # Part of a full run: keep going; the URLs and expected values are in run.log.
+        # Non-interactive full run: the extension is removed before anyone can
+        # look at the console, so do not present the URLs as available.
+        record OLMV1-011..013 SKIPPED "not exercised in the non-interactive full run - run --phase console to perform the manual checks"
         safe_uninstall "$CE_NAME"
         purge_leftovers
     fi
@@ -483,11 +512,13 @@ phase_upgrade() {
     summary=$(operator_status_summary)
     operator_ready 300s || ready=false
     if ! $ready; then
+        capture_failure_diagnostics olmv1-020
         record OLMV1-020 FAIL "operator NOT ready (${summary}) at $(ce_version "$CE_NAME")"
     elif [[ -n $PROFILE && -f ${PROFILE}/verify.sh ]]; then
         if run_profile_script verify.sh post-upgrade; then
             record OLMV1-020 PASS "operator ready (${summary}) at $(ce_version "$CE_NAME"); profile verify.sh passed"
         else
+            capture_failure_diagnostics olmv1-020
             record OLMV1-020 FAIL "operator ready (${summary}) at $(ce_version "$CE_NAME"); profile verify.sh failed"
         fi
     else
@@ -518,8 +549,8 @@ build_migration_cli() {
     local dir="${EVIDENCE_DIR}/olm-0to1"
     local bin="${dir}/bin/migrate-operators-v0-to-v1"
     if [[ -x $bin ]]; then printf '%s\n' "$bin"; return 0; fi
-    if ! command -v git >/dev/null 2>&1 || ! command -v go >/dev/null 2>&1; then
-        warn "git and go are required to build the olm-0to1 migration CLI"
+    if ! command -v git >/dev/null 2>&1 || ! command -v go >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
+        warn "git, a recent Go toolchain and make are required to build the olm-0to1 migration CLI"
         return 1
     fi
     rm -rf "$dir"
@@ -534,10 +565,10 @@ build_migration_cli() {
 
 # 023-026: migrate a fresh OLMv0 install with the olm-0to1 CLI.
 run_olm_0to1_checks() {
-    local mig csv crs note
+    local mig csv crs
     mig=$(build_migration_cli)
     if [[ -z $mig ]]; then
-        record OLMV1-023..026 BLOCKED "could not build migrate-operators-v0-to-v1 from operator-framework/olm-0to1 (needs git and a recent Go toolchain); see run.log"
+        record OLMV1-023..026 BLOCKED "could not build migrate-operators-v0-to-v1 from operator-framework/olm-0to1 (needs git, a recent Go toolchain and make); see run.log"
         return 0
     fi
     log "olm-0to1 CLI: ${mig} (commit $(cat "${EVIDENCE_DIR}/olm-0to1-commit.txt" 2>/dev/null || echo unknown))"
@@ -549,11 +580,31 @@ run_olm_0to1_checks() {
     capture_owned_crds
     apply_operand
     run_profile_script verify.sh pre-migration || warn "operand not healthy under OLMv0"
+    # Snapshot operand identities before the migration so preservation can be
+    # verified per object afterwards.
+    local pre_crs pre_count
+    pre_crs=$(operand_cr_rows)
+    pre_count=$(printf '%s\n' "$pre_crs" | sed '/^$/d' | wc -l | tr -d ' ')
 
-    if "$mig" check "$PKG" -n "$NS" >"${EVIDENCE_DIR}/olm-0to1-check.txt" 2>&1; then
-        record OLMV1-023 PASS "migrate-operators-v0-to-v1 check: ${PKG} ready to migrate (olm-0to1-check.txt)"
+    # check exits 0 even for an ineligible operator, so eligibility must be
+    # read from the structured output, not the exit code.
+    if "$mig" check "$PKG" -n "$NS" --output jsonl >"${EVIDENCE_DIR}/olm-0to1-check.txt" 2>&1; then
+        local eligibility status reason
+        eligibility=$(jq -r 'select(.type=="check") | [.data.status, (.data.reason // "")] | @tsv' "${EVIDENCE_DIR}/olm-0to1-check.txt" 2>/dev/null | tail -1)
+        status=${eligibility%%$'\t'*}; reason=${eligibility#*$'\t'}
+        case "$status" in
+            Eligible)
+                record OLMV1-023 PASS "migrate-operators-v0-to-v1 check: ${PKG} eligible to migrate (olm-0to1-check.txt)"
+                ;;
+            "")
+                record OLMV1-023 FAIL "could not determine eligibility from olm-0to1-check.txt (no structured check result)"
+                ;;
+            *)
+                record OLMV1-023 FAIL "migrate-operators-v0-to-v1 check: ${PKG} not eligible: ${status}${reason:+ - }${reason} (olm-0to1-check.txt)"
+                ;;
+        esac
     else
-        record OLMV1-023 FAIL "migrate-operators-v0-to-v1 check reported issues (olm-0to1-check.txt): $(tail -n 1 "${EVIDENCE_DIR}/olm-0to1-check.txt")"
+        record OLMV1-023 FAIL "migrate-operators-v0-to-v1 check failed (olm-0to1-check.txt): $(tail -n 1 "${EVIDENCE_DIR}/olm-0to1-check.txt")"
     fi
     if "$mig" convert "$PKG" -n "$NS" --dry-run >"${EVIDENCE_DIR}/olm-0to1-convert-dryrun.txt" 2>&1; then
         record OLMV1-024 PASS "convert --dry-run previewed the migration (olm-0to1-convert-dryrun.txt)"
@@ -568,14 +619,24 @@ run_olm_0to1_checks() {
         record OLMV1-025 FAIL "convert did not result in an Installed ClusterExtension (olm-0to1-convert.txt): $(tail -n 1 "${EVIDENCE_DIR}/olm-0to1-convert.txt")"
     fi
     crs=$(operand_cr_rows | wc -l | tr -d ' ')
-    note="operand not checked (no profile operand.yaml)"
-    [[ $crs -gt 0 ]] && note="${crs} operand CR(s) present"
+    local missing_cr=0
+    if [[ -n $pre_crs ]]; then
+        local ccrd cns cname
+        while IFS='|' read -r ccrd cns cname; do
+            [[ -z $cname ]] && continue
+            oc get "$ccrd" "$cname" ${cns:+-n "$cns"} >/dev/null 2>&1 || missing_cr=$((missing_cr + 1))
+        done <<<"$pre_crs"
+    fi
     if ! operator_ready 180s; then
         record OLMV1-026 FAIL "operator deployments not ready after the CLI migration"
+    elif [[ $pre_count -gt 0 && $missing_cr -gt 0 ]]; then
+        record OLMV1-026 FAIL "operator ready but ${missing_cr}/${pre_count} pre-migration operand CR(s) missing after the CLI migration"
+    elif [[ $pre_count -gt 0 ]]; then
+        record OLMV1-026 PASS "operator ready after the CLI migration; all ${pre_count} pre-migration operand CR(s) still present"
     elif [[ -n $PROFILE && -f ${PROFILE}/operand.yaml && $crs -eq 0 ]]; then
         record OLMV1-026 FAIL "operator ready but no operand CRs present after the CLI migration"
     else
-        record OLMV1-026 PASS "operator ready after the CLI migration; ${note}"
+        record OLMV1-026 PASS "operator ready after the CLI migration; operand preservation unverified (no operand CRs before conversion)"
     fi
     run_profile_script verify.sh post-migration || warn "operand not healthy after the CLI migration"
 
@@ -602,8 +663,9 @@ phase_migration() {
         record OLMV1-021 FAIL "operand CR backup incomplete - aborting migration before any deletion"
         return 1
     fi
-    # Release the operand finalizers while the OLMv0 operator is still running.
-    delete_operand_crs || warn "operand CRs did not delete under OLMv0"
+    # Delete only the CRs recorded in the verified backup; objects created
+    # after the backup must not be removed - they have no recoverable copy.
+    delete_backed_up_operand_crs "$bdir" || warn "backed-up operand CRs did not delete under OLMv0"
 
     oc delete subscription "$PKG" -n "$NS" >&2
     oc delete csv "$csv" -n "$NS" >&2
@@ -646,6 +708,23 @@ phase_migration() {
     local restored=true
     restore_operand_crs "$bdir" || restored=false
     local post_ok=true post_note="operand verification unavailable (no profile verify.sh)"
+    if ! $restored; then
+        # Do not tear down the migration target: the backup and the installed
+        # extension are the only recovery path for the failed restore.
+        record OLMV1-021 FAIL "ClusterExtension Installed $(ce_version "$CE_NAME") in ${NS}, but operand CR restoration from backup failed"
+        record OLMV1-022 FAIL "operand CR restoration from backup failed; CRs restored=${restored}; CRs present: $(operand_cr_rows | wc -l | tr -d ' ')"
+        cat >&2 <<EOF
+OPERAND RESTORATION FAILED - leaving ${CE_NAME} installed and keeping the backup at ${bdir}.
+To finish the restoration manually:
+  1. Inspect what failed:  inspect the apply errors above; the backup objects are in ${bdir}/*.json
+  2. Re-apply the backup:  for f in ${bdir}/*.json; do oc apply -f "\$f"; done
+  3. Check each CR is back: for f in ${bdir}/*.json; do jq -c '.[]|{kind,name:.metadata.name,ns:.metadata.namespace}' "\$f"; done
+  4. Once the operand CRs are restored and the operator is healthy, clean up with:
+       $0 --package ${PKG} --phase cleanup --evidence-dir ${EVIDENCE_DIR}
+Do NOT run --phase cleanup until the operand CRs are restored; it deletes them.
+EOF
+        return 1
+    fi
     if [[ -n $PROFILE && -f ${PROFILE}/verify.sh ]]; then
         if run_profile_script verify.sh post-migration; then
             post_note="profile verify.sh passed"
@@ -653,12 +732,7 @@ phase_migration() {
             post_ok=false; post_note="profile verify.sh failed"
         fi
     fi
-    $restored || post_ok=false
-    if $restored; then
-        record OLMV1-021 PASS "ClusterExtension Installed $(ce_version "$CE_NAME") in ${NS} after removing colliding objects; operand CRs restored from backup"
-    else
-        record OLMV1-021 FAIL "ClusterExtension Installed $(ce_version "$CE_NAME") in ${NS}, but operand CR restoration from backup failed"
-    fi
+    record OLMV1-021 PASS "ClusterExtension Installed $(ce_version "$CE_NAME") in ${NS} after removing colliding objects; operand CRs restored from backup"
 
     # --- 022: operand still healthy / data preserved ---
     if $post_ok; then
