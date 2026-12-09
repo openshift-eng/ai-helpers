@@ -117,7 +117,10 @@ Gather every work item already associated with the feature:
 5. Every key in `.work/test-plan-to-jira/<FEATURE_KEY>/created.json` (written by step 7),
    fetched by key. Jira search can lag behind creation, so this catches items created by
    a recent run that search does not return yet. If one of these fetches fails, the
-   inventory is incomplete.
+   inventory is incomplete. A `pending` entry has no key: if the label search returns an
+   item whose marker names that slug, record its key in the entry and treat it as
+   created; otherwise report the deliverable as Unknown, skip it in `--create`, and ask
+   the user to check Jira for it.
 
    **Known limitation:** `created.json` exists only in the checkout that ran step 7. A
    re-run from a different checkout relies on Jira search alone, which can briefly miss
@@ -138,9 +141,9 @@ For each deliverable, decide from the existing items' summaries and descriptions
 |---|---|
 | **Tracked** | An item clearly covers the deliverable's scope and done condition. A `[test-plan-to-jira]` marker is a fast path only when its `feature=` equals the requested feature key and its `item=` equals this deliverable's slug. |
 | **Partially tracked** | An item covers part of it, e.g. the rollback scenario but not the RHEL 10 variant, or the unit test but not the CI wiring. Name the item and the missing part. Do not edit it. |
-| **Needs repair** | An item created by this skill for this deliverable (marker match, or a `created.json` entry for this slug) exists, but its parent is not one of the feature's engineering Epics (as defined in step 7), or its type differs from the `type` recorded for its key in `created.json`. Report the key and what to fix. Never draft a new item for it, so a re-run cannot create a duplicate. |
+| **Needs repair** | The item that covers it was found only through step 3's label search or `created.json`, because it is no longer under the feature: its parent is not an Epic that is a direct child of the feature (any status, excluding `OSDOCS`). Report the key and its current parent. Never draft a new item for it, so a re-run cannot create a duplicate. Moving an item between the feature's own Epics, closing its Epic, or changing its type is a team decision: still Tracked. |
 | **Missing** | No item covers it. |
-| **Unknown** | The inventory is incomplete (see Step 3). |
+| **Unknown** | The inventory is incomplete (see Step 3), or `created.json` has a `pending` entry for this deliverable's slug that has not been reconciled. |
 
 Match on meaning, not wording. A Story titled "Raise MAX_VERSION_SKEW to 3" tracks a
 deliverable "Allow 4.22 → 5.2 in version compatibility check" when its description covers
@@ -247,11 +250,11 @@ Omit empty sections. Then offer `--create` if there are Missing deliverables.
    - a final description line:
      `[test-plan-to-jira] feature=<FEATURE_KEY> item=<slug> plan-rev=<revision>`
    - Never set `fixVersions`.
-5. As soon as creation returns a key, append
-   `{key, slug, parent, type, status: "unverified"}` to
-   `.work/test-plan-to-jira/<FEATURE_KEY>/created.json`, before any other call. Then
-   read the issue back, compare its parent and type with the request, and update that
-   entry's `status`:
+5. Immediately before each creation call, append `{slug, parent, type, status:
+   "pending"}` to `.work/test-plan-to-jira/<FEATURE_KEY>/created.json`. As soon as the
+   call returns a key, add `key` to that entry and set `status: "unverified"`; if the call
+   fails with no issue created, remove the entry. Then read the issue back, compare its
+   parent and type with the request, and update the entry's `status`:
    - `verified` — parent and type both match; report the key as created.
    - `mismatch` — record which differ in `mismatch` (`["parent"]`, `["type"]`, or both)
      and report the key with the expected and actual values, for a fix by hand.
