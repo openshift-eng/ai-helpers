@@ -282,18 +282,20 @@ phase_install() {
 
     # --- 009: uninstall in the safe order ---
     safe_uninstall "$CE_NAME"
-    local left_crds crd ns_ok leftovers
+    local left_crds crd ns_ok leftovers left_pods
     left_crds=""
     while read -r crd; do
         [[ -z $crd ]] && continue
         oc get crd "$crd" >/dev/null 2>&1 && left_crds+="${crd} "
     done < <(owned_crds)
     oc get ns "$NS" >/dev/null 2>&1 && ns_ok=yes || ns_ok=no
+    left_pods=$(oc get pods -n "$NS" --no-headers 2>/dev/null | grep -cvE 'Terminating|Succeeded|Completed' || true)
+    left_pods=${left_pods:-0}
     leftovers=$(diff_crds | wc -l | tr -d ' ')
-    if [[ -z $left_crds && $ns_ok == yes ]]; then
+    if [[ -z $left_crds && $ns_ok == yes && ${left_pods:-0} == 0 ]]; then
         record OLMV1-009 PASS "operand CRs -> ClusterExtension removed operator and owned CRDs, namespace kept; runtime-created CRDs left behind: ${leftovers}"
     else
-        record OLMV1-009 FAIL "CRDs still present: ${left_crds:-none}; namespace kept=${ns_ok}; runtime-created CRDs: ${leftovers}"
+        record OLMV1-009 FAIL "CRDs still present: ${left_crds:-none}; namespace kept=${ns_ok}; operator pods left in ${NS}: ${left_pods}; runtime-created CRDs: ${leftovers}"
     fi
 
     # --- 010: reinstall into the existing namespace ---

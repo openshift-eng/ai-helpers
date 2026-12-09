@@ -149,7 +149,9 @@ or notes that no `verify.sh` was available.
 
 - **`Installed=True` is not enough.** Rejections and errors surface on `Progressing` with
   reason `Retrying`; a steady-state extension shows `Progressing=True/Succeeded`. Always read
-  `Progressing` when a patch "silently" does nothing.
+  `Progressing` when a patch "silently" does nothing. Note that `Installed=True` can also
+  report success *before an upgrade has started*; the upgrade checks wait for
+  `status.install.bundle.version` to change instead of trusting the condition.
 - **`INFO` and `INCONCLUSIVE` are results, not failures.** They mean the expectation could not
   be exercised (for example `Strict` with a compatible CRD) or reality differed from the
   assumption and was recorded.
@@ -193,7 +195,13 @@ reported, never deleted.
   in 023-026 may reflect the tool rather than the operator. The manual migration path
   (021/022) runs independently of it.
 - The `Strict` negative case (017) needs a bundle with a breaking CRD change; published
-  bundles usually only add fields.
+  bundles usually only add fields. Note that `crdUpgradeSafety: Strict` can also block an
+  upgrade that merely adds a validation rule (e.g. a CEL rule) to a field that already exists
+  in the installed bundle — adding a rule to an existing field is treated as unsafe.
+- Catalog upgrade graphs are not guaranteed to connect across minor releases. When they
+  don't, 015 passes (the off-graph jump is rejected) and 016/018 require
+  `upgradeConstraintPolicy: SelfCertified` to exercise the upgrade at all; a passing 016 may
+  therefore be the only path, not an anomaly.
 - Migration is exercised for the namespace the script installed OLMv0 into. Custom OLMv0
   namespaces should work via `--namespace` but are not routinely exercised.
 - Discovery assumes the OLMv1 `ClusterObjectSet.status.observedPhases[].objectDetails[]`

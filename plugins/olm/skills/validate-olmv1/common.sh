@@ -28,7 +28,7 @@ require_cmds() {
 
 require_reachable_cluster() {
     oc whoami --request-timeout=15s >/dev/null 2>&1 \
-        || die "cluster not reachable (context '$(oc config current-context 2>/dev/null)')"
+        || die "cluster not reachable (context '$(oc config current-context 2>/dev/null)') - disposable/cluster-bot clusters expire after ~2h; launch a fresh one"
 }
 
 # ---------- results ----------
