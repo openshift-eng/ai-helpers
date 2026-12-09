@@ -237,9 +237,17 @@ gh api --paginate \
   || { echo "Comment lookup failed; count is unverified" >&2; exit 1; }
 ACTUAL_COMMENTS=$(jq -s 'add // 0' "$RUN_DIR/comment-page-counts.txt")
 echo "review=$REVIEW_ID state=$REVIEW_STATE comments=$ACTUAL_COMMENTS expected=$EXPECTED_COMMENTS"
+fail() { echo "Verification failed: $*" >&2; exit 1; }
+[ "$REVIEW_STATE" = "PENDING" ] || fail "review state is $REVIEW_STATE, not PENDING"
+[ "$(jq -r '.commit_id' "$RESPONSE_FILE")" = "$COMMIT_ID" ] || fail "review commit_id does not match $COMMIT_ID"
+jq -e --arg marker "$REVIEW_RUN_MARKER" '.body | contains($marker)' "$RESPONSE_FILE" >/dev/null \
+  || fail "review body does not contain this run's marker"
+[ "$ACTUAL_COMMENTS" = "$EXPECTED_COMMENTS" ] || fail "found $ACTUAL_COMMENTS inline comments, expected $EXPECTED_COMMENTS"
+echo "Verification OK"
 ```
 
-Proceed to Step 6.3 only when all of these hold:
+The script exits non-zero unless all of these hold. Proceed to
+Step 6.3 only when it prints `Verification OK`:
 
 - `$REVIEW_ID` is a non-empty numeric ID (not `null`)
 - `$REVIEW_STATE` (from the re-fetched review) is `PENDING`
