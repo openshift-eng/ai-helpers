@@ -59,6 +59,8 @@ Pin the reviewed head SHA:
 
 ```bash
 COMMIT_ID=$(gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER" --jq '.head.sha')
+REVIEW_RUN_TOKEN="deep-review-run-$(date +%Y%m%d%H%M%S)-$$"
+printf '%s' "$REVIEW_RUN_TOKEN" > /tmp/deep-review-run-token
 ```
 
 **GitHub inline comment fields:**
@@ -81,12 +83,18 @@ these top-level keys: `commit_id`, `body`, `comments`. Example:
 ```json
 {
   "commit_id": "<COMMIT_ID>",
-  "body": "<short review summary>",
+  "body": "<short review summary>\n<!-- $REVIEW_RUN_TOKEN -->",
   "comments": [
     {"path": "pkg/foo.go", "line": 42, "side": "RIGHT", "body": "..."}
   ]
 }
 ```
+
+The HTML comment in `body` is the run token. It is not visible in the
+rendered review, but it lets recovery confirm that a recovered PENDING
+review was created by this review run rather than another session.
+Use the exact `$REVIEW_RUN_TOKEN` generated above and keep the token
+file until the review is submitted or dropped.
 
 **CRITICAL**: Do NOT include an `"event"` field in the create payload
 — not `COMMENT`, not `REQUEST_CHANGES`, not `APPROVE`, not an empty
@@ -105,6 +113,9 @@ non-zero and prints the reason if any check fails. If it fails, do
   PAYLOAD=/tmp/deep-review-payload.json
   fail() { echo "Preflight failed: $*" >&2; exit 1; }
   jq -e . "$PAYLOAD" >/dev/null || fail "payload is not valid JSON"
+  REVIEW_RUN_TOKEN=$(cat /tmp/deep-review-run-token)
+  jq -e --arg token "$REVIEW_RUN_TOKEN" '.body | contains($token)' \
+    "$PAYLOAD" >/dev/null || fail "body does not contain the review run token"
   # 1. Intended inline comment count must be nonempty.
   EXPECTED_COMMENTS=$(jq '.comments | length' "$PAYLOAD")
   [ "$EXPECTED_COMMENTS" -ge 1 ] || fail "no inline comments to post"
@@ -150,12 +161,15 @@ existing `$REVIEW_ID` (or ask the user to drop it).
 
 If the create call fails (non-2xx, e.g., 422 for a line outside the
 diff), do not blindly retry. First re-run preflight check 4: if a
-pending review now exists, fetch that review object into
+pending review matching this run's token, `commit_id`, and
+authenticated user exists, fetch that review object into
 `/tmp/deep-review-response.json`, treat it as the review for this
-run, and go to Step 6.2d. Otherwise, fix the offending comments
-(move them to the review body), re-run all preflight checks, and make
-one more create attempt. Never send a retry with an `event` field or
-with an empty `comments` array.
+run, and go to Step 6.2d. Otherwise, stop and ask the user how to
+handle the existing review; do not adopt a review that cannot be
+confirmed as this run's review. If no review was created, fix the
+offending comments (move them to the review body), re-run all
+preflight checks, and make one more create attempt. Never send a
+retry with an `event` field or with an empty `comments` array.
 
 ### Step 6.2d: Verify before the approval gate
 
@@ -173,22 +187,33 @@ Proceed to Step 6.3 only when all of these hold:
 
 - `$REVIEW_ID` is a non-empty numeric ID (not `null`)
 - `$REVIEW_STATE` is `PENDING`
+- The response's `commit_id` equals `$COMMIT_ID`
+- The response body contains the exact run token from
+  `/tmp/deep-review-run-token`
 - `$ACTUAL_COMMENTS` equals `$EXPECTED_COMMENTS`
 
 If the response file is missing or unparseable after a successful
-create, recover the user's PENDING review on the PR with preflight
-check 4's query, fetch that review object into
-`/tmp/deep-review-response.json`, and re-run this verification step —
-do **not** create again:
+create, recover this run's PENDING review on the PR, fetch that
+review object into `/tmp/deep-review-response.json`, and re-run this
+verification step — do **not** create again:
 
 ```bash
-RECOVERED_REVIEW_ID=$(gh api --paginate \\
-  "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews" \\
-  --jq ".[] | select(.state == \\"PENDING\\" and .user.login == \\"$ME\\") | .id" \\
-  | head -1)
-gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews/$RECOVERED_REVIEW_ID" \\
+ME=$(gh api user --jq '.login')
+COMMIT_ID=$(jq -r '.commit_id' /tmp/deep-review-payload.json)
+REVIEW_RUN_TOKEN=$(cat /tmp/deep-review-run-token)
+CANDIDATES=$(gh api --paginate \
+  "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews" \
+  --jq ".[] | select(.state == \"PENDING\" and .user.login == \"$ME\" and .commit_id == \"$COMMIT_ID\" and (.body | contains(\"$REVIEW_RUN_TOKEN\"))) | .id")
+CANDIDATE_COUNT=$(printf '%s\n' "$CANDIDATES" | awk 'NF {count++} END {print count+0}')
+[ "$CANDIDATE_COUNT" -eq 1 ] || { echo "Expected one matching review, found $CANDIDATE_COUNT" >&2; exit 1; }
+RECOVERED_REVIEW_ID=$CANDIDATES
+gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews/$RECOVERED_REVIEW_ID" \
   > /tmp/deep-review-response.json
 ```
+
+If this query returns no ID or more than one ID, do not guess and do
+not create again. Show the candidate review IDs to the user and ask
+which review belongs to this run.
 
 If any check fails, do not submit and do not create another review.
 Report the mismatch to the user with the review ID and offer to
