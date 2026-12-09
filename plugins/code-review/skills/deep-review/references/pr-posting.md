@@ -150,11 +150,12 @@ existing `$REVIEW_ID` (or ask the user to drop it).
 
 If the create call fails (non-2xx, e.g., 422 for a line outside the
 diff), do not blindly retry. First re-run preflight check 4: if a
-pending review now exists, treat it as the review for this run and
-go to Step 6.2d. Otherwise, fix the offending comments (move them to
-the review body), re-run all preflight checks, and make one more
-create attempt. Never send a retry with an `event` field or with an
-empty `comments` array.
+pending review now exists, fetch that review object into
+`/tmp/deep-review-response.json`, treat it as the review for this
+run, and go to Step 6.2d. Otherwise, fix the offending comments
+(move them to the review body), re-run all preflight checks, and make
+one more create attempt. Never send a retry with an `event` field or
+with an empty `comments` array.
 
 ### Step 6.2d: Verify before the approval gate
 
@@ -175,8 +176,19 @@ Proceed to Step 6.3 only when all of these hold:
 - `$ACTUAL_COMMENTS` equals `$EXPECTED_COMMENTS`
 
 If the response file is missing or unparseable after a successful
-create, recover the ID by listing the user's PENDING review on the
-PR (preflight check 4's query) — do **not** create again.
+create, recover the user's PENDING review on the PR with preflight
+check 4's query, fetch that review object into
+`/tmp/deep-review-response.json`, and re-run this verification step —
+do **not** create again:
+
+```bash
+RECOVERED_REVIEW_ID=$(gh api --paginate \\
+  "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews" \\
+  --jq ".[] | select(.state == \\"PENDING\\" and .user.login == \\"$ME\\") | .id" \\
+  | head -1)
+gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews/$RECOVERED_REVIEW_ID" \\
+  > /tmp/deep-review-response.json
+```
 
 If any check fails, do not submit and do not create another review.
 Report the mismatch to the user with the review ID and offer to
