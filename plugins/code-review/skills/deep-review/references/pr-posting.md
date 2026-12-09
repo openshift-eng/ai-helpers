@@ -44,8 +44,18 @@ with inline comments on specific lines:
 
 If the user says no, stop here.
 
-If yes, pin the reviewed head SHA and create the review using
-line-based comments (not deprecated `position`):
+If yes, build the inline comments, run the preflight checks, then
+create **exactly one** PENDING review for this review run with every
+inline comment included in the initial create payload.
+
+**Use `gh api` for review creation.** Do not use the GitHub MCP
+`pull_request_review_write` tool (or any other wrapper) to create
+the review, and do not create an empty review and add comments to it
+afterwards — the comments must be in the single create call.
+
+### Step 6.2a: Build the payload
+
+Pin the reviewed head SHA:
 
 ```bash
 COMMIT_ID=$(gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER" --jq '.head.sha')
@@ -63,8 +73,67 @@ COMMIT_ID=$(gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER" --jq '.head.sha')
 If a finding's line falls outside any diff hunk, skip the inline
 comment and include it in the review body instead.
 
-**CRITICAL**: Do NOT include an `"event"` field in the JSON payload.
-Omitting it creates a PENDING review.
+Cap at **30 inline comments**. Overflow goes to the review body.
+
+Write the payload to `/tmp/deep-review-payload.json` with exactly
+these top-level keys: `commit_id`, `body`, `comments`. Example:
+
+```json
+{
+  "commit_id": "<COMMIT_ID>",
+  "body": "<short review summary>",
+  "comments": [
+    {"path": "pkg/foo.go", "line": 42, "side": "RIGHT", "body": "..."}
+  ]
+}
+```
+
+**CRITICAL**: Do NOT include an `"event"` field in the create payload
+— not `COMMENT`, not `REQUEST_CHANGES`, not `APPROVE`, not an empty
+string. Omitting `event` is what makes the review PENDING. Any
+`event` value submits the review immediately as a top-level review
+and bypasses the approval gate in Step 6.3.
+
+### Step 6.2b: Preflight checks (before calling GitHub)
+
+Run this as a single command before the create call. It exits
+non-zero and prints the reason if any check fails. If it fails, do
+**not** call the create endpoint — report the failure to the user.
+
+```bash
+(
+  PAYLOAD=/tmp/deep-review-payload.json
+  fail() { echo "Preflight failed: $*" >&2; exit 1; }
+  jq -e . "$PAYLOAD" >/dev/null || fail "payload is not valid JSON"
+  # 1. Intended inline comment count must be nonempty.
+  EXPECTED_COMMENTS=$(jq '.comments | length' "$PAYLOAD")
+  [ "$EXPECTED_COMMENTS" -ge 1 ] || fail "no inline comments to post"
+  # 2. No event field in the create payload.
+  ! jq -e 'has("event")' "$PAYLOAD" >/dev/null \
+    || fail "payload contains an event field"
+  # 3. commit_id is the pinned SHA.
+  [ "$(jq -r '.commit_id' "$PAYLOAD")" = "$COMMIT_ID" ] \
+    || fail "commit_id does not match pinned SHA"
+  # 4. The authenticated user has no existing PENDING review on this PR.
+  ME=$(gh api user --jq '.login') || fail "could not resolve gh user"
+  EXISTING=$(gh api --paginate "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews" \
+    --jq ".[] | select(.state == \"PENDING\" and .user.login == \"$ME\") | .id") \
+    || fail "could not list existing reviews"
+  [ -z "$EXISTING" ] || fail "existing PENDING review(s): $EXISTING"
+  echo "Preflight OK: $EXPECTED_COMMENTS inline comments"
+)
+```
+
+- If the preflight fails on check 1 (zero inline comments — e.g.,
+  every finding fell outside diff hunks), do not create a review at all. Tell the user
+  there are no inline-eligible findings; the verdict comment from
+  Step 6.1 already covers them.
+- If the preflight fails on check 4, a pending review already exists
+  (GitHub allows only one per user per PR). Stop and ask the user
+  whether to drop it or keep it; never create a second review and
+  never delete it without explicit confirmation.
+
+### Step 6.2c: Create the review (once)
 
 ```bash
 gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews" \
@@ -73,14 +142,45 @@ gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews" \
   > /tmp/deep-review-response.json
 ```
 
-Capture the created review id (and any comment IDs from this
-attempt only — use those IDs if a 422 requires cleanup/retry):
+**Call this endpoint at most once per review run.** If it returns a
+2xx response, a review now exists — **never retry the create**, even
+if the response looks wrong, output parsing fails, or the comment
+count does not match. Go to Step 6.2d and fix forward on the
+existing `$REVIEW_ID` (or ask the user to drop it).
+
+If the create call fails (non-2xx, e.g., 422 for a line outside the
+diff), do not blindly retry. First re-run preflight check 4: if a
+pending review now exists, treat it as the review for this run and
+go to Step 6.2d. Otherwise, fix the offending comments (move them to
+the review body), re-run all preflight checks, and make one more
+create attempt. Never send a retry with an `event` field or with an
+empty `comments` array.
+
+### Step 6.2d: Verify before the approval gate
 
 ```bash
+EXPECTED_COMMENTS=$(jq '.comments | length' /tmp/deep-review-payload.json)
 REVIEW_ID=$(jq -r '.id' < /tmp/deep-review-response.json)
+REVIEW_STATE=$(jq -r '.state' < /tmp/deep-review-response.json)
+ACTUAL_COMMENTS=$(gh api --paginate \
+  "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews/$REVIEW_ID/comments" \
+  --jq 'length' | jq -s 'add')
+echo "review=$REVIEW_ID state=$REVIEW_STATE comments=$ACTUAL_COMMENTS expected=$EXPECTED_COMMENTS"
 ```
 
-Cap at **30 inline comments**. Overflow goes to the review body.
+Proceed to Step 6.3 only when all of these hold:
+
+- `$REVIEW_ID` is a non-empty numeric ID (not `null`)
+- `$REVIEW_STATE` is `PENDING`
+- `$ACTUAL_COMMENTS` equals `$EXPECTED_COMMENTS`
+
+If the response file is missing or unparseable after a successful
+create, recover the ID by listing the user's PENDING review on the
+PR (preflight check 4's query) — do **not** create again.
+
+If any check fails, do not submit and do not create another review.
+Report the mismatch to the user with the review ID and offer to
+"drop" it (Step 6.3) so they can decide how to proceed.
 
 ### Inline comment format
 
@@ -125,7 +225,8 @@ Suggestion: {suggestion}
 ## Step 6.3: User approval gate
 
 ```text
-PENDING review created with N inline comments on PR #NNN.
+PENDING review $REVIEW_ID created with N inline comments on PR #NNN
+(verified: N of N expected).
 
 Commands:
   "submit"           — post as informational comment
