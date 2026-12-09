@@ -55,10 +55,18 @@ afterwards — the comments must be in the single create call.
 
 ### Step 6.2a: Build the payload
 
-Pin the reviewed head SHA:
+Pin the reviewed commit: set `COMMIT_ID` to the `REVIEWED_SHA`
+recorded at checkout in Step 1.2. Do not re-fetch the PR head here.
+If the PR advanced after checkout, the findings describe the older
+commit, so the review must stay attached to it:
 
 ```bash
-COMMIT_ID=$(gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER" --jq '.head.sha')
+COMMIT_ID='<REVIEWED_SHA recorded in Step 1.2>'
+[[ "$COMMIT_ID" =~ ^[0-9a-f]{40}$ ]] || { echo "REVIEWED_SHA is not a full commit SHA" >&2; exit 1; }
+CURRENT_HEAD=$(gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER" --jq '.head.sha') \
+  || { echo "Could not fetch current PR head" >&2; exit 1; }
+[ "$CURRENT_HEAD" = "$COMMIT_ID" ] \
+  || echo "Note: PR head moved to $CURRENT_HEAD since review; posting against reviewed commit $COMMIT_ID"
 REVIEW_RUN_TOKEN="deep-review-$(date +%Y%m%d%H%M%S)-$$-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 RUN_DIR="/tmp/deep-review-${REVIEW_RUN_TOKEN}"
 TOKEN_FILE="$RUN_DIR/run-marker"
@@ -91,9 +99,9 @@ source "$RUN_DIR/run-env"
 ```
 
 **GitHub inline comment fields:**
-- Always set `commit_id` to `$COMMIT_ID` (the SHA you reviewed).
-  Omitting it defaults to the current PR head, which can drift if
-  a new push lands between diff calculation and the API call
+- Always set `commit_id` to `$COMMIT_ID` (the reviewed commit from
+  checkout). Omitting it defaults to the current PR head, which can
+  differ from the code that was reviewed if a new push landed
 - Prefer `path`, `line`, and `side` (`RIGHT` for additions/context
   on the new file; `LEFT` for deletions)
 - For multi-line comments, also set `start_line` / `start_side`
@@ -215,17 +223,26 @@ RUN_DIR='<the exact RUN_DIR printed above>'
 source "$RUN_DIR/run-env"
 EXPECTED_COMMENTS=$(jq '.comments | length' "$PAYLOAD_FILE")
 REVIEW_ID=$(jq -r '.id' < "$RESPONSE_FILE")
+[[ "$REVIEW_ID" =~ ^[0-9]+$ ]] || { echo "Response has no numeric review ID" >&2; exit 1; }
+# Re-fetch the live review so state reflects GitHub now, not the create response.
+gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews/$REVIEW_ID" \
+  > "$RUN_DIR/review-live.json" \
+  || { echo "Could not fetch review $REVIEW_ID" >&2; exit 1; }
+cp "$RUN_DIR/review-live.json" "$RESPONSE_FILE"
 REVIEW_STATE=$(jq -r '.state' < "$RESPONSE_FILE")
-ACTUAL_COMMENTS=$(gh api --paginate \
+# Fail if any comment page fails; never compare a partial count.
+gh api --paginate \
   "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews/$REVIEW_ID/comments" \
-  --jq 'length' | jq -s 'add')
+  --jq 'length' > "$RUN_DIR/comment-page-counts.txt" \
+  || { echo "Comment lookup failed; count is unverified" >&2; exit 1; }
+ACTUAL_COMMENTS=$(jq -s 'add // 0' "$RUN_DIR/comment-page-counts.txt")
 echo "review=$REVIEW_ID state=$REVIEW_STATE comments=$ACTUAL_COMMENTS expected=$EXPECTED_COMMENTS"
 ```
 
 Proceed to Step 6.3 only when all of these hold:
 
 - `$REVIEW_ID` is a non-empty numeric ID (not `null`)
-- `$REVIEW_STATE` is `PENDING`
+- `$REVIEW_STATE` (from the re-fetched review) is `PENDING`
 - The response's `commit_id` equals `$COMMIT_ID`
 - The response body contains the exact `$REVIEW_RUN_MARKER`
 - `$ACTUAL_COMMENTS` equals `$EXPECTED_COMMENTS`

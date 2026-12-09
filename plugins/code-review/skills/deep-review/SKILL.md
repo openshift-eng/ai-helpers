@@ -115,8 +115,11 @@ Check out locally (always quote shell arguments):
 
 **GitHub:**
 ```bash
-gh pr checkout "$PR_NUMBER" --repo "$OWNER/$REPO"
+gh pr checkout "$PR_NUMBER" --repo "$OWNER/$REPO" && git rev-parse HEAD
 ```
+
+Record the printed SHA as `REVIEWED_SHA`. It is the commit every
+finding describes, and Phase 6 attaches the review to it.
 
 **GitLab:**
 ```bash
