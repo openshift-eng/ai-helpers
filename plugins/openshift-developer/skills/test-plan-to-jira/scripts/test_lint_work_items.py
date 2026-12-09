@@ -11,6 +11,7 @@ import io
 import json
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import lint_work_items as lint
@@ -201,6 +202,23 @@ class Cli(unittest.TestCase):
             path.write_bytes(b"\xff\xfe[")
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(lint.main([str(path)]), 2)
+
+    def test_reads_utf8_regardless_of_locale(self):
+        # 99 chars as UTF-8; 101 if "→" were decoded with a cp1252 locale default.
+        summary = "Add checkVersionCompatibility assertions for direct 4.22 → 5.2 upgrades and bootc rollback handling"
+        self.assertEqual(len(summary), 99)
+        original = Path.read_text
+
+        def cp1252_default(self, encoding=None, errors=None):
+            return original(self, encoding=encoding or "cp1252", errors=errors)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "drafts.json")
+            path.write_bytes(json.dumps([draft(summary=summary)], ensure_ascii=False).encode("utf-8"))
+            out = io.StringIO()
+            with unittest.mock.patch.object(Path, "read_text", cp1252_default), contextlib.redirect_stdout(out):
+                code = lint.main([str(path)])
+        self.assertEqual(code, 0, out.getvalue())
 
     def test_cross_item_check_tolerates_bad_types(self):
         report = lint.lint_items([draft(acceptance_criteria=5), draft(slug="other", acceptance_criteria="x")])

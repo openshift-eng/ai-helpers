@@ -221,8 +221,10 @@ Omit empty sections. Then offer `--create` if there are Missing deliverables.
    - `D2 parent USHIFT-1301` — set a draft's parent; it must be one of the candidate Epics.
      A draft with an unresolved parent cannot be created until one is set
    - a list of IDs, e.g. `D1 D3` — create only those
-   - an edit, e.g. `edit D2: <change>` — apply the change, re-run the lint on the edited
-     draft, show it again, and ask again
+   - an edit, e.g. `edit D2: <change>` — write the change back to `drafts.json`, re-run
+     the full lint command from step 5 on the whole file (it catches duplicates across
+     drafts), fix any findings, then show the edited draft again and ask again. Never
+     show an edited draft for approval until the lint exits `0`
    - `none` — create nothing
    Create nothing until the user replies. Treat an ambiguous reply, or one naming an ID
    that isn't listed, as no approval: ask again. An approval covers only the drafts as
@@ -237,11 +239,15 @@ Omit empty sections. Then offer `--create` if there are Missing deliverables.
    - a final description line:
      `[test-plan-to-jira] feature=<FEATURE_KEY> item=<slug> plan-rev=<revision>`
    - Never set `fixVersions`.
-5. Read each created issue back and confirm its type and parent match the request.
-   Report its key, and append `{key, slug, parent}` to
-   `.work/test-plan-to-jira/<FEATURE_KEY>/created.json`. Never claim success without the
-   read-back. If the read-back shows the wrong parent, report the issue key as needing
-   its parent fixed by hand. On a per-item error, record it and continue.
+5. As soon as creation returns a key, append `{key, slug, parent, status: "unverified"}`
+   to `.work/test-plan-to-jira/<FEATURE_KEY>/created.json`, before any other call. Then
+   read the issue back and confirm its type and parent match the request, and update
+   that entry's `status`:
+   - `verified` — type and parent match; report the key as created.
+   - `wrong-parent` — report the key as needing its parent fixed by hand.
+   - leave `unverified` if the read-back fails; report the key as created but unconfirmed.
+   Never claim success without a `verified` read-back. Keep every entry whatever its
+   status: step 3 fetches all of them. On a per-item error, record it and continue.
 
 Never edit, transition, or close existing items. Partial-match additions are suggestions
 for a human to apply.

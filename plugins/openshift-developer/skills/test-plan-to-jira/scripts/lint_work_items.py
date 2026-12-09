@@ -306,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
         print(__doc__, file=sys.stderr)
         return 2
     try:
-        data = json.loads(Path(argv[0]).read_text())
+        data = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         print(f"cannot read drafts: {exc}", file=sys.stderr)
         return 2
