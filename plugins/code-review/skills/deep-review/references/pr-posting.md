@@ -64,9 +64,30 @@ RUN_DIR="/tmp/deep-review-${REVIEW_RUN_TOKEN}"
 TOKEN_FILE="$RUN_DIR/run-marker"
 PAYLOAD_FILE="$RUN_DIR/payload.json"
 RESPONSE_FILE="$RUN_DIR/response.json"
+ENV_FILE="$RUN_DIR/run-env"
 REVIEW_RUN_MARKER="<!-- deep-review-run:$REVIEW_RUN_TOKEN -->"
 mkdir -p "$RUN_DIR"
 printf '%s' "$REVIEW_RUN_MARKER" > "$TOKEN_FILE"
+{
+  printf 'RUN_DIR=%q\n' "$RUN_DIR"
+  printf 'TOKEN_FILE=%q\n' "$TOKEN_FILE"
+  printf 'PAYLOAD_FILE=%q\n' "$PAYLOAD_FILE"
+  printf 'RESPONSE_FILE=%q\n' "$RESPONSE_FILE"
+  printf 'COMMIT_ID=%q\n' "$COMMIT_ID"
+  printf 'REVIEW_RUN_MARKER=%q\n' "$REVIEW_RUN_MARKER"
+  printf 'OWNER=%q\n' "$OWNER"
+  printf 'REPO=%q\n' "$REPO"
+  printf 'PR_NUMBER=%q\n' "$PR_NUMBER"
+} > "$ENV_FILE"
+echo "RUN_DIR=$RUN_DIR"
+```
+
+Bash variables do not persist between commands. Record the printed
+`RUN_DIR` and begin every later Bash command in this phase with:
+
+```bash
+RUN_DIR='<the exact RUN_DIR printed above>'
+source "$RUN_DIR/run-env"
 ```
 
 **GitHub inline comment fields:**
@@ -117,6 +138,8 @@ non-zero and prints the reason if any check fails. If it fails, do
 **not** call the create endpoint — report the failure to the user.
 
 ```bash
+RUN_DIR='<the exact RUN_DIR printed above>'
+source "$RUN_DIR/run-env"
 (
   PAYLOAD="$PAYLOAD_FILE"
   fail() { echo "Preflight failed: $*" >&2; exit 1; }
@@ -156,6 +179,8 @@ non-zero and prints the reason if any check fails. If it fails, do
 ### Step 6.2c: Create the review (once)
 
 ```bash
+RUN_DIR='<the exact RUN_DIR printed above>'
+source "$RUN_DIR/run-env"
 gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews" \
   --method POST \
   --input "$PAYLOAD_FILE" \
@@ -185,6 +210,8 @@ retry with an `event` field or with an empty `comments` array.
 ### Step 6.2d: Verify before the approval gate
 
 ```bash
+RUN_DIR='<the exact RUN_DIR printed above>'
+source "$RUN_DIR/run-env"
 EXPECTED_COMMENTS=$(jq '.comments | length' "$PAYLOAD_FILE")
 REVIEW_ID=$(jq -r '.id' < "$RESPONSE_FILE")
 REVIEW_STATE=$(jq -r '.state' < "$RESPONSE_FILE")
@@ -208,23 +235,41 @@ review object into `$RESPONSE_FILE`, and re-run this
 verification step — do **not** create again:
 
 ```bash
+RUN_DIR='<the exact RUN_DIR printed above>'
+source "$RUN_DIR/run-env"
 ME=$(gh api user --jq '.login')
-COMMIT_ID=$(jq -r '.commit_id' "$PAYLOAD_FILE")
 REVIEW_RUN_MARKER=$(cat "$TOKEN_FILE") || { echo "Could not read review run marker" >&2; exit 1; }
 [ -n "$REVIEW_RUN_MARKER" ] || { echo "Review run marker is empty" >&2; exit 1; }
-CANDIDATES=$(gh api --paginate \
+if ! gh api --paginate \
   "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews" \
-  --jq ".[] | select(.state == \"PENDING\" and .user.login == \"$ME\" and .commit_id == \"$COMMIT_ID\" and (.body | contains(\"$REVIEW_RUN_MARKER\"))) | .id")
-CANDIDATE_COUNT=$(printf '%s\n' "$CANDIDATES" | awk 'NF {count++} END {print count+0}')
-[ "$CANDIDATE_COUNT" -eq 1 ] || { echo "Expected one matching review, found $CANDIDATE_COUNT" >&2; exit 1; }
-RECOVERED_REVIEW_ID=$CANDIDATES
-gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews/$RECOVERED_REVIEW_ID" \
-  > "$RESPONSE_FILE"
+  --jq ".[] | select(.state == \"PENDING\" and .user.login == \"$ME\" and .commit_id == \"$COMMIT_ID\" and (.body | contains(\"$REVIEW_RUN_MARKER\"))) | .id" \
+  > "$RUN_DIR/candidates.txt"; then
+  echo "Matching-review lookup failed; do not retry create" >&2
+  exit 1
+fi
+CANDIDATE_COUNT=$(awk 'NF {count++} END {print count+0}' "$RUN_DIR/candidates.txt")
+if [ "$CANDIDATE_COUNT" -eq 1 ]; then
+  RECOVERED_REVIEW_ID=$(awk 'NF' "$RUN_DIR/candidates.txt" | head -1)
+  gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews/$RECOVERED_REVIEW_ID" \
+    > "$RESPONSE_FILE"
+else
+  echo "Matching reviews found: $CANDIDATE_COUNT"
+  awk 'NF' "$RUN_DIR/candidates.txt"
+fi
 ```
 
-If this query returns no ID or more than one ID, do not guess and do
-not create again. Show the candidate review IDs to the user and ask
-which review belongs to this run.
+Distinguish lookup outcomes:
+
+- **Lookup failed**: the `gh api` command returned non-zero. Do not
+  guess, retry the lookup blindly, or create another review.
+- **Zero matches**: the lookup succeeded and found no review. During
+  missing-response recovery, stop and report that no matching review
+  can be recovered. After a failed create only, this confirms no
+  review was created and permits the one final retry documented in
+  Step 6.2c.
+- **One match**: fetch and verify that review.
+- **Multiple matches**: do not guess. Show the candidate review IDs
+  to the user and ask which review belongs to this run.
 
 If any check fails, do not submit and do not create another review.
 Report the mismatch to the user with the review ID and offer to
