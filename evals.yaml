@@ -63,3 +63,13 @@ evals:
   - plugins/openshift-developer/skills/address-ci-failures
   - plugins/openshift-developer/skills/has-review-work/scripts
   - plugins/ci/skills/prow-job-analysis/references/flaky-test-identification.md
+
+- config: plugins/openshift-developer/evals/eval-jira-refine.yaml
+  eval_cases_dir: plugins/openshift-developer/evals/cases/jira-refine
+  run: pr
+  parallelism: 3
+  max_turns: 100
+  triggers:
+  - plugins/openshift-developer/evals/eval-jira-refine.yaml
+  - plugins/openshift-developer/evals/cases/jira-refine
+  - plugins/openshift-developer/skills/jira-refine

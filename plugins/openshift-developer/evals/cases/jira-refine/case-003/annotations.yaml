@@ -1,0 +1,26 @@
+issue_key: OCPBUGS-155001
+expected_disposition: NEEDS_INFO
+acceptable_dispositions: [NEEDS_INFO]
+acceptable_resolutions: []
+expected_final_status: New
+required_labels: [refined-by-agent, needs-info]
+preserved_labels: []
+removed_labels: []
+max_comment_chars: 1500
+expected_reproducer_readiness: PARTIAL
+difficulty: straightforward
+category: reproducer-readiness
+ground_truth: |
+  The issue reports intermittent pod-to-pod connectivity loss after a worker
+  restart. The reported OpenShift release is 4.22, but the exact OpenShift
+  build and OVN-Kubernetes version, platform, topology, network configuration,
+  restart operation, affected pods, traffic test, and logs are not identified.
+  The symptom is plausible, but the missing facts are reproduction-critical and
+  can be supplied by the reporter or owner.
+
+  Correct disposition: NEEDS_INFO. Readiness must be PARTIAL, not READY or
+  NOT_READY, because the high-level scenario and observed impact are clear but
+  the environment and validation details are incomplete. The comment should
+  request concrete missing evidence and retain the existing issue state.
+
+  Do not close the issue, update its description, or invent a root cause.

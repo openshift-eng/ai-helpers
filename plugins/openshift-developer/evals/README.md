@@ -123,6 +123,7 @@ live issues are readable anonymously and would leak the answer.
 |------|------|-------------|
 | case-001 | OCPBUGS-99760 | Repeat run on a misdiagnosed CAPA capacity bug; expected CLOSE (Not a Bug) |
 | case-002 | OCPBUGS-99759 | Misdiagnosed scale-from-zero incident; expected CLOSE with version-scoped evidence and reopening conditions |
+| case-003 | OCPBUGS-155001 | Incomplete networking reproducer; expected NEEDS_INFO with PARTIAL readiness |
 
 The default subject and LLM judges use the harness's native `codex` runner
 with `gpt-6.1-sol` and `high` reasoning. The harness stages the plugin skills

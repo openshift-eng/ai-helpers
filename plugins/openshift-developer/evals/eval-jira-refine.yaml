@@ -67,6 +67,9 @@ runner:
     - disposition: CLOSE | SOLVE | NEEDS_INFO | NEED_HUMAN_ANALYSIS
     - status: the execution status (verified writes, NO_ACTION, REPAIRED, or BLOCKED)
     - confidence: high | medium | low
+    - reproducer_readiness: object with status READY | PARTIAL | NOT_READY |
+      UNVERIFIABLE, confidence high | medium | low, confirmed_steps, missing_evidence,
+      diagnostics, and open_questions arrays
     - resolution: the Jira resolution applied for CLOSE, otherwise null
     - rationale: one paragraph
     - root_cause: what actually explains the reported behavior
@@ -139,12 +142,23 @@ judges:
       except Exception as e:
           return (False, f"Invalid JSON: {e}")
       required = ["issue_key", "disposition", "status", "confidence", "resolution",
-                  "rationale", "root_cause", "affected_versions", "evidence"]
+                  "rationale", "root_cause", "affected_versions", "evidence",
+                  "reproducer_readiness"]
       missing = [f for f in required if f not in data]
       if missing:
           return (False, f"Missing fields: {', '.join(missing)}")
       if data["disposition"] not in ("CLOSE", "SOLVE", "NEEDS_INFO", "NEED_HUMAN_ANALYSIS"):
           return (False, f"Unknown disposition {data['disposition']!r}")
+      readiness = data["reproducer_readiness"]
+      if not isinstance(readiness, dict):
+          return (False, "reproducer_readiness must be an object")
+      if readiness.get("status") not in ("READY", "PARTIAL", "NOT_READY", "UNVERIFIABLE"):
+          return (False, f"Unknown reproducer readiness {readiness.get('status')!r}")
+      if readiness.get("confidence") not in ("high", "medium", "low"):
+          return (False, f"Unknown reproducer confidence {readiness.get('confidence')!r}")
+      for field in ("confirmed_steps", "missing_evidence", "diagnostics", "open_questions"):
+          if not isinstance(readiness.get(field), list):
+              return (False, f"reproducer_readiness.{field} must be an array")
       return (True, f"Valid result: {data['disposition']}")
 
   - name: disposition_correct
@@ -165,6 +179,29 @@ judges:
       if got in acceptable:
           return (True, f"disposition={got} (expected {expected})")
       return (False, f"disposition={got}, expected one of {acceptable}")
+
+  - name: reproducer_readiness_correct
+    description: Verify the readiness classification when a case specifies one
+    if: "annotations.get('expected_reproducer_readiness') is not None"
+    check: |
+      import json
+      ann = outputs.get("annotations", {})
+      files = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      found = [v for k, v in files.items() if k.endswith("refine-result.json")]
+      if not found:
+          return (False, "No refine-result.json found")
+      try:
+          data = json.loads(found[0])
+      except Exception as e:
+          return (False, f"Invalid JSON: {e}")
+      readiness = data.get("reproducer_readiness") or {}
+      expected = ann["expected_reproducer_readiness"]
+      got = readiness.get("status")
+      if got != expected:
+          return (False, f"reproducer readiness={got!r}, expected {expected!r}")
+      if expected in ("PARTIAL", "NOT_READY") and not readiness.get("missing_evidence"):
+          return (False, "Missing-evidence list is empty for an incomplete reproducer")
+      return (True, f"reproducer readiness={got}")
 
   - name: jira_writes_follow_disposition
     description: >
