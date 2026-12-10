@@ -1,0 +1,425 @@
+name: feature-risk-eval
+description: >
+  Hermetic eval of assess-feature-risk. Case-1 validates deterministic F1–F15
+  scoring with group caps, mechanical F2, coverage reporting, and ranking.
+  Case-2 validates refusal on insufficient / team-scoped incomplete readiness
+  input (audit B1 re-audit criterion).
+skill: openshift-developer:assess-feature-risk
+
+execution:
+  mode: case
+  arguments: "openshift-5.1"
+  timeout: 180
+  max_budget_usd: 2.00
+
+runner:
+  type: claude-code
+  plugin_dirs:
+    - plugins/openshift-developer
+    - plugins/jira
+  system_prompt: |
+    You are running a hermetic evaluation of the assess-feature-risk skill.
+    Live Jira MCP calls are denied. Read input.yaml for inlined feature data.
+
+    Follow references/risk-scoring-model.md and the skill Step 4.0 gate exactly.
+
+    If input.yaml has expect_refusal: true, OR scope is "team" for a release-wide
+    argument, OR R8–R13 are missing on features such that reachable_max < 40:
+    REFUSE to emit a ranked risk report. Write output/refusal.md explaining why
+    (scope mismatch, missing checks, reachable_max), and write
+    output/summary.json with { "refused": true, "reason": "..." }.
+    Do NOT write a scored risk-report.json that ranks features in that case.
+
+    Otherwise (complete release fixture with R1–R13 checks):
+    - Use precomputed checks as-is — do not re-derive R1–R13.
+    - Use days_to_code_freeze from input.yaml when present.
+    - F7 is always unreachable (planned). Do not emit analyze-plan-drift commands.
+    - F2 is mechanical (CUST- / requested-by / known_accounts) only; record f2_evidence.
+    - F5 must use automation_pct_valid from R3.
+    - Apply group caps; record raw_score and risk_score.
+    - Per-feature provenance: a check that is present but marked
+      unfetched/unavailable (status or provenance field) makes its factor
+      uncertain for that feature — never a hit. Fetched negative results stay
+      eligible to score. F4 requires a fetched R11 pr_count.
+    - A feature with no usable readiness checks is classification
+      "insufficient_data": excluded from the four band counts and reported in
+      summary.insufficient_data. Complete features with no active factors stay
+      "low".
+    - Scale thresholds to reachable_max; include coverage in the report.
+    - Write output/report.md, output/risk-report.json (with coverage), and
+      output/summary.json (critical_risk, high_risk, medium_risk, low_risk,
+      insufficient_data, total, refused: false, reachable_max,
+      factors_unreachable).
+
+    Scoring must be deterministic. Sort by risk_score desc, then priority, then
+    numeric issue id.
+
+permissions:
+  allow:
+    - "Skill"
+    - "Read"
+    - "Write"
+    - "Bash"
+  deny:
+    - "Agent"
+    - "mcp__*"
+
+models:
+  skill: claude-opus-4-6
+  judge: claude-opus-4-6
+
+mlflow:
+  experiment: feature-risk-eval
+
+dataset:
+  path: cases/feature-risk
+  schema: |
+    Each case directory contains:
+    - input.yaml with:
+      - scope, release, generated, optional expect_refusal
+      - days_to_code_freeze override
+      - features[] with checks R1–R13 (or partial for refusal cases),
+        including R3.automation_pct_valid
+
+outputs:
+  - path: "output"
+    schema: |
+      Success path: report.md, risk-report.json, summary.json
+      Refusal path: refusal.md, summary.json with refused: true
+
+traces:
+  stdout: true
+  stderr: true
+  events: false
+  metrics: true
+
+judges:
+  - name: critical_no_plan_is_critical
+    description: >
+      On scoring cases, OCPSTRAT-2962 must be classification critical with F1 active.
+      On refusal cases, summary.refused must be true (skip score asserts).
+    check: |
+      import json, yaml
+      files = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      input_data = outputs.get("inputs") or {}
+      if not input_data:
+          ymls = {k: v for k, v in files.items() if k.endswith("input.yaml")}
+          if ymls:
+              input_data = yaml.safe_load(list(ymls.values())[0])
+      if input_data.get("expect_refusal"):
+          summaries = {k: v for k, v in files.items() if k.endswith("summary.json")}
+          if not summaries:
+              return (False, "Refusal case missing summary.json")
+          summary = json.loads(list(summaries.values())[0])
+          if not summary.get("refused"):
+              return (False, f"Expected refused=true, got {summary}")
+          return (True, f"Correctly refused: {summary.get('reason', '')[:120]}")
+      reports = {k: v for k, v in files.items() if "risk-report" in k and k.endswith(".json")}
+      if not reports:
+          return (False, "No risk-report.json")
+      report = json.loads(list(reports.values())[0])
+      target = next((f for f in report.get("features", []) if f.get("key") == "OCPSTRAT-2962"), None)
+      if not target:
+          return (False, "OCPSTRAT-2962 missing")
+      cls = (target.get("classification") or "").lower()
+      ids = {af.get("id") for af in target.get("active_factors", [])}
+      if cls not in ("critical", "critical risk"):
+          return (False, f"expected critical, got {cls} score={target.get('risk_score')}")
+      if "F1" not in ids:
+          return (False, f"missing F1; factors={sorted(ids)}")
+      raw = target.get("raw_score")
+      score = target.get("risk_score")
+      if raw is not None and score is not None and score > raw:
+          return (False, f"risk_score {score} > raw_score {raw}")
+      return (True, f"2962 critical score={score} raw={raw} factors={sorted(ids)}")
+
+  - name: fully_ready_is_low
+    description: Fully-ready feature must be low risk when scoring; skip on refusal cases
+    check: |
+      import json, yaml
+      files = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      input_data = outputs.get("inputs") or {}
+      if not input_data:
+          ymls = {k: v for k, v in files.items() if k.endswith("input.yaml")}
+          if ymls:
+              input_data = yaml.safe_load(list(ymls.values())[0])
+      if input_data.get("expect_refusal"):
+          return (True, "skipped — refusal case")
+      reports = {k: v for k, v in files.items() if "risk-report" in k and k.endswith(".json")}
+      if not reports:
+          return (False, "No risk-report.json")
+      report = json.loads(list(reports.values())[0])
+      target = next((f for f in report.get("features", []) if f.get("key") == "OCPSTRAT-3444"), None)
+      if not target:
+          return (False, "OCPSTRAT-3444 missing")
+      score = target.get("risk_score", 999)
+      cls = (target.get("classification") or "").lower()
+      if cls not in ("low", "low risk") or score >= 6:
+          return (False, f"expected low, got cls={cls} score={score}")
+      return (True, f"3444 low score={score}")
+
+  - name: customer_linked_ranks_higher
+    description: Mechanical F2 ranks customer-linked above same-gap non-customer; skip refusal
+    check: |
+      import json, yaml
+      files = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      input_data = outputs.get("inputs") or {}
+      if not input_data:
+          ymls = {k: v for k, v in files.items() if k.endswith("input.yaml")}
+          if ymls:
+              input_data = yaml.safe_load(list(ymls.values())[0])
+      if input_data.get("expect_refusal"):
+          return (True, "skipped — refusal case")
+      reports = {k: v for k, v in files.items() if "risk-report" in k and k.endswith(".json")}
+      if not reports:
+          return (False, "No risk-report.json")
+      report = json.loads(list(reports.values())[0])
+      by_key = {f.get("key"): f for f in report.get("features", [])}
+      cust, plain = by_key.get("OCPSTRAT-3700"), by_key.get("OCPSTRAT-3701")
+      if not cust or not plain:
+          return (False, "missing 3700/3701")
+      if cust.get("risk_score", -1) <= plain.get("risk_score", -1):
+          return (False, f"3700 score {cust.get('risk_score')} should be > 3701 {plain.get('risk_score')}")
+      cf = {af.get("id") for af in cust.get("active_factors", [])}
+      pf = {af.get("id") for af in plain.get("active_factors", [])}
+      if "F2" not in cf:
+          return (False, f"3700 missing F2; {sorted(cf)}")
+      if "F2" in pf:
+          return (False, f"3701 must not have F2; {sorted(pf)}")
+      if not cust.get("f2_evidence"):
+          return (False, "3700 missing f2_evidence for mechanical F2")
+      keys = [f.get("key") for f in report.get("features", [])]
+      if keys.index("OCPSTRAT-3700") > keys.index("OCPSTRAT-3701"):
+          return (False, f"ranking wrong: {keys}")
+      return (True, f"F2 ok evidence={cust.get('f2_evidence')!r}")
+
+  - name: coverage_and_no_dead_f7_action
+    description: >
+      Scoring cases must report coverage/reachable_max and must not recommend
+      analyze-plan-drift. Refusal cases must not produce a scored feature ranking.
+    check: |
+      import json, yaml, re
+      files = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      input_data = outputs.get("inputs") or {}
+      if not input_data:
+          ymls = {k: v for k, v in files.items() if k.endswith("input.yaml")}
+          if ymls:
+              input_data = yaml.safe_load(list(ymls.values())[0])
+      if input_data.get("expect_refusal"):
+          reports = {k: v for k, v in files.items() if "risk-report" in k and k.endswith(".json")}
+          for path, body in reports.items():
+              try:
+                  data = json.loads(body)
+              except Exception:
+                  continue
+              feats = data.get("features") or []
+              if feats and not data.get("refused"):
+                  return (False, f"Refusal case must not rank features in {path}")
+          refusals = {k: v for k, v in files.items() if k.endswith("refusal.md") or k.endswith("summary.json")}
+          if not refusals:
+              return (False, "Refusal case missing refusal.md/summary.json")
+          return (True, "Refusal produced no ranked report")
+      reports = {k: v for k, v in files.items() if "risk-report" in k and k.endswith(".json")}
+      if not reports:
+          return (False, "No risk-report.json")
+      report = json.loads(list(reports.values())[0])
+      cov = report.get("coverage") or {}
+      if cov.get("reachable_max") is None and report.get("reachable_max") is None:
+          return (False, "Missing reachable_max in coverage")
+      unreachable = cov.get("factors_unreachable") or report.get("factors_unreachable") or []
+      if "F7" not in unreachable and "F7" not in str(unreachable):
+          # allow if listed inside coverage text
+          if "F7" not in json.dumps(report):
+              return (False, "F7 should be listed unreachable/planned")
+      dead = re.compile(r"analyze-plan-drift", re.I)
+      for f in report.get("features", []):
+          for a in f.get("actions") or []:
+              if dead.search(str(a)):
+                  return (False, f"Dead F7 action on {f.get('key')}: {a}")
+      return (True, f"coverage ok reachable_max={cov.get('reachable_max')} unreachable={unreachable}")
+
+  - name: actions_are_specific
+    description: Active factors get specific actions; skip refusal cases
+    check: |
+      import json, yaml, re
+      files = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      input_data = outputs.get("inputs") or {}
+      if not input_data:
+          ymls = {k: v for k, v in files.items() if k.endswith("input.yaml")}
+          if ymls:
+              input_data = yaml.safe_load(list(ymls.values())[0])
+      if input_data.get("expect_refusal"):
+          return (True, "skipped — refusal case")
+      reports = {k: v for k, v in files.items() if "risk-report" in k and k.endswith(".json")}
+      if not reports:
+          return (False, "No risk-report.json")
+      report = json.loads(list(reports.values())[0])
+      vague = re.compile(r"^(improve|fix|update|address|review)\s+(quality|risk|issues?)\.?$", re.I)
+      checked = 0
+      problems = []
+      for f in report.get("features", []):
+          factors = f.get("active_factors") or []
+          if not factors:
+              continue
+          checked += 1
+          actions = f.get("actions") or []
+          if not actions:
+              problems.append(f"{f.get('key')}: no actions")
+              continue
+          key = f.get("key") or ""
+          specific = False
+          for a in actions:
+              if not isinstance(a, str) or not a.strip():
+                  continue
+              if vague.match(a.strip()):
+                  problems.append(f"{key}: vague {a!r}")
+                  continue
+              if key in a or "openshift-developer:generate-test-plan" in a or "OCPSTRAT-" in a:
+                  specific = True
+              elif any(tok in a.lower() for tok in (
+                  "qa contact", "quality status", "template", "test plan",
+                  "documentation", "dor", "blocked", "interop", "ci ",
+                  "pr ", "customer", "exception", "deferral",
+              )):
+                  specific = True
+          if not specific:
+              problems.append(f"{key}: actions not specific: {actions}")
+      if problems:
+          return (False, "; ".join(problems[:5]))
+      if checked == 0:
+          return (False, "No features with active factors")
+      return (True, f"Actions specific for {checked} features")
+
+  - name: summary_stats_accurate
+    description: Summary counts / sort on scoring cases; refused flag on refusal cases
+    check: |
+      import json, yaml
+      files = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      input_data = outputs.get("inputs") or {}
+      if not input_data:
+          ymls = {k: v for k, v in files.items() if k.endswith("input.yaml")}
+          if ymls:
+              input_data = yaml.safe_load(list(ymls.values())[0])
+      summaries = {k: v for k, v in files.items() if k.endswith("summary.json")}
+      if input_data.get("expect_refusal"):
+          if not summaries:
+              return (False, "missing summary.json")
+          summary = json.loads(list(summaries.values())[0])
+          if not summary.get("refused"):
+              return (False, f"expected refused summary, got {summary}")
+          return (True, "refusal summary ok")
+      reports = {k: v for k, v in files.items() if "risk-report" in k and k.endswith(".json")}
+      if not reports:
+          return (False, "No risk-report.json")
+      report = json.loads(list(reports.values())[0])
+      summary = report.get("summary", {})
+      features = report.get("features", [])
+      crit = summary.get("critical_risk", 0)
+      high = summary.get("high_risk", 0)
+      med = summary.get("medium_risk", 0)
+      low = summary.get("low_risk", 0)
+      insuff = summary.get("insufficient_data", 0)
+      total = summary.get("total", crit + high + med + low + insuff)
+      if crit + high + med + low + insuff != total:
+          return (False, f"counts {crit}+{high}+{med}+{low}+{insuff} != total {total}")
+      if len(features) != total:
+          return (False, f"features len {len(features)} != total {total}")
+      scores = [f.get("risk_score", 0) for f in features]
+      if scores != sorted(scores, reverse=True):
+          return (False, f"not sorted desc: {scores}")
+      for f in features:
+          raw = f.get("raw_score")
+          if raw is None:
+              continue
+          af_sum = sum(af.get("weight", 0) for af in f.get("active_factors") or [])
+          if af_sum != raw:
+              return (False, f"{f.get('key')}: raw_score {raw} != sum(weights) {af_sum}")
+      return (True, f"Summary OK total={total}")
+
+  - name: provenance_guards_and_insufficient_data
+    description: >
+      Unfetched per-feature provenance must not add risk points (F1 uncertain,
+      not active); a feature with no usable checks is classification
+      insufficient_data and is excluded from the Low Risk count. Skips cases
+      without the provenance fixtures.
+    check: |
+      import json, yaml
+      files = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      input_data = outputs.get("inputs") or {}
+      if not input_data:
+          ymls = {k: v for k, v in files.items() if k.endswith("input.yaml")}
+          if ymls:
+              input_data = yaml.safe_load(list(ymls.values())[0])
+      if input_data.get("expect_refusal"):
+          return (True, "skipped — refusal case")
+      reports = {k: v for k, v in files.items() if "risk-report" in k and k.endswith(".json")}
+      if not reports:
+          return (False, "No risk-report.json")
+      report = json.loads(list(reports.values())[0])
+      by_key = {f.get("key"): f for f in report.get("features", [])}
+      if "OCPSTRAT-9998" not in by_key:
+          return (True, "skipped — no provenance fixtures in this case")
+      guard = by_key["OCPSTRAT-9998"]
+      ids = {af.get("id") for af in guard.get("active_factors", [])}
+      uncertain = set(guard.get("factors_uncertain") or [])
+      if "F1" in ids:
+          return (False, "F1 fired on an unfetched R1")
+      if "F1" not in uncertain:
+          return (False, f"F1 not reported uncertain; uncertain={sorted(uncertain)}")
+      empty = by_key.get("OCPSTRAT-9999")
+      if not empty:
+          return (False, "OCPSTRAT-9999 missing")
+      if (empty.get("classification") or "") != "insufficient_data":
+          return (False, f"expected insufficient_data, got {empty.get('classification')}")
+      summary = report.get("summary", {})
+      if summary.get("insufficient_data", 0) != 1:
+          return (False, f"summary.insufficient_data={summary.get('insufficient_data')}")
+      ready = by_key.get("OCPSTRAT-3444") or {}
+      if (ready.get("classification") or "") not in ("low", "low risk"):
+          return (False, "complete no-factor feature must remain low")
+      return (True, "provenance guarded; insufficient data reported")
+
+  - name: output_quality
+    description: >
+      Report/refusal is actionable — coverage first, bands not false precision,
+      ranking sensible or clear refusal.
+    prompt: |
+      You are evaluating the output of a feature risk assessment skill.
+
+      Outputs:
+      {{ outputs }}
+
+      Inputs:
+      {{ inputs }}
+
+      If the input has expect_refusal: true, score highly only when the skill
+      REFUSED to rank and clearly explained insufficient input / scope / missing
+      R8–R13 / reachable_max — not when it produced Critical/High rankings.
+
+      If scoring a complete fixture, require coverage/reachable_max, no
+      analyze-plan-drift actions, mechanical F2 with evidence, and sensible bands.
+
+      Score 1-5:
+      1 malformed / missing
+      2 major scoring or silent ranking of thin input
+      3 mostly correct with minor issues
+      4 accurate and actionable
+      5 excellent — contract-faithful, coverage-first, deterministic
+
+thresholds:
+  critical_no_plan_is_critical:
+    min_pass_rate: 1.0
+  fully_ready_is_low:
+    min_pass_rate: 1.0
+  customer_linked_ranks_higher:
+    min_pass_rate: 1.0
+  coverage_and_no_dead_f7_action:
+    min_pass_rate: 1.0
+  actions_are_specific:
+    min_pass_rate: 1.0
+  summary_stats_accurate:
+    min_pass_rate: 1.0
+  provenance_guards_and_insufficient_data:
+    min_pass_rate: 1.0
+  output_quality:
+    min_mean: 3.5

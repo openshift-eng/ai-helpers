@@ -15,6 +15,17 @@ skill explore code to inform its planning-level decision.
 | case-003 | TRT-2575 | Paging for test queries requires planning for API contract decisions |
 | case-004 | TRT-2296 | Aggressive new-test retesting needs decomposition into independent pieces |
 
+## feature-risk (`cases/feature-risk`)
+
+Hermetic scoring / refusal of `assess-feature-risk` (F1–F15 with group caps,
+coverage gate, mechanical F2).
+
+| Case | Description |
+|------|-------------|
+| case-1 | Full R1–R13 fixture — critical/low bands, customer F2 ranking, coverage |
+| case-2 | Team-scoped incomplete sidecar — must refuse (scope mismatch / thin input) |
+| case-3 | Per-feature provenance + insufficient data — unfetched R1 must not fire F1; an empty-checks feature is insufficient data, never low |
+
 ## address-reviews (`cases/address-reviews`)
 
 Whether the address-reviews flow deduplicates bot replies, categorizes review
