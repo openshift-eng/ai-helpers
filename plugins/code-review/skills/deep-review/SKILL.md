@@ -359,14 +359,21 @@ panel arbiter has ratified the disposition.
 - **External tool not installed/timeout**: Skip, warn, continue.
 - **Subagent timeout**: Report which specialist timed out, continue.
 - **No changes**: Stop — "No changes found."
-- **Review creation fails (422)**: Delete only comment/review IDs
-  created by the current attempt, then retry. Never delete existing
-  reviewer comments from other runs or authors.
+- **Review creation fails (non-2xx, e.g. 422)**: Follow Step 6.2c in
+  [references/pr-posting.md](references/pr-posting.md) — check for an
+  existing PENDING review first, then make at most one more attempt. Never delete
+  existing reviewer comments from other runs or authors.
 
 ## Guardrails
 
 - Never submit a PR review without explicit user confirmation.
 - Never use `"event"` in the initial review creation payload.
+- Create exactly one PENDING review per review run, with all inline
+  comments in the initial create payload. Never create a review with
+  an empty `comments` array, and never retry a create call that
+  returned a successful response.
+- Verify the review ID, `PENDING` state, and inline comment count
+  before presenting the approval gate.
 - **Review agents MUST NOT modify any files in the working tree.**
 - **Never `git push`, force-push, or push to protected branches
   (`main`/`master`) or any other remote.** Do not assume remote
