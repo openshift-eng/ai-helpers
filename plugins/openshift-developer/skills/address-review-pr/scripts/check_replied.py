@@ -14,6 +14,8 @@ Output:
     JSON with check results including reason and any existing reply details.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import subprocess

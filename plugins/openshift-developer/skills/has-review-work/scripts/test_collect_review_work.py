@@ -52,6 +52,22 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(candidates[0]["original_line"], 30)
         self.assertEqual(skipped["replied"], 1)
 
+    def test_planning_dedup_requires_bot_identity_and_matches_the_target(self):
+        conversation = [
+            comment(1),
+            comment(2, "This separate request is still open"),
+            comment(3, "Updated.\n*AI-assisted response*\n<!-- trt-plan-review: issue_comment 1 -->",
+                    login="review-agent[bot]", time="2026-10-02T14:00:00Z"),
+            comment(4, "*AI-assisted response*\n<!-- trt-plan-review: issue_comment 2 -->",
+                    login="stranger", time="2026-10-02T15:00:00Z"),
+        ]
+        candidates, skipped = collect_candidates(
+            [], [], conversation, {}, "review-agent[bot]", lambda login: login == "reviewer",
+            plan_review=True,
+        )
+        self.assertEqual([candidate["id"] for candidate in candidates], [2])
+        self.assertEqual(skipped, {"replied": 1, "bot": 1, "unauthorized": 1})
+
     def test_human_followup_in_answered_thread_remains_eligible(self):
         inline = [
             comment(1, line=10),
@@ -277,6 +293,17 @@ class ApiTests(unittest.TestCase):
         run.return_value.stdout = "not json"
         with self.assertRaisesRegex(RuntimeError, "valid JSON"):
             run_gh(["api", "anything"])
+
+    @patch("collect_review_work.subprocess.run")
+    def test_planning_checks_distinguish_an_empty_list_from_lookup_failure(self, run):
+        args = ["pr", "checks"]
+        run.return_value = subprocess.CompletedProcess([], 1, "", "no checks reported on the 'plan' branch")
+        self.assertEqual(run_gh(args, allow_failure_json=True, no_checks_branch="plan"), [])
+        run.return_value.stderr = "HTTP 403"
+        with self.assertRaisesRegex(RuntimeError, "valid JSON"):
+            run_gh(args, allow_failure_json=True, no_checks_branch="plan")
+        run.return_value.stdout = json.dumps([FAILURE])
+        self.assertEqual(run_gh(args, allow_failure_json=True, no_checks_branch="plan"), [FAILURE])
 
     @patch("collect_review_work.run_gh", return_value=[[{"id": 1}], [{"id": 2}]])
     def test_rest_pages_are_flattened(self, run):

@@ -27,6 +27,8 @@ from check_replied import is_bot_reply, normalized_login, paginated_items
 
 GH_TIMEOUT = 30
 MAX_COMMENT_BODY_LENGTH = 5000
+PLAN_REPLY_MARKER = "<!-- trt-plan-review: {} {} -->"
+PLAN_REPLY_PATTERN = re.compile(r"<!-- trt-plan-review: (issue_comment|review) ([1-9][0-9]*) -->$")
 THREAD_QUERY = """
 query($owner:String!,$repo:String!,$number:Int!,$endCursor:String) {
   repository(owner:$owner, name:$repo) {
@@ -41,10 +43,16 @@ query($owner:String!,$repo:String!,$number:Int!,$endCursor:String) {
 """
 
 
-def run_gh(args: list[str], *, allow_failure_json: bool = False) -> Any:
+def run_gh(
+    args: list[str], *, allow_failure_json: bool = False, no_checks_branch: str | None = None,
+) -> Any:
     result = subprocess.run(
         ["gh", *args], capture_output=True, text=True, timeout=GH_TIMEOUT,
     )
+    if no_checks_branch is not None:
+        no_checks = f"no checks reported on the '{no_checks_branch}' branch"
+        if result.returncode == 1 and no_checks in (result.stderr.strip(), result.stdout.strip()):
+            return []
     if result.returncode and not allow_failure_json:
         raise RuntimeError(f"gh request failed (exit {result.returncode})")
     try:
@@ -52,7 +60,7 @@ def run_gh(args: list[str], *, allow_failure_json: bool = False) -> Any:
     except json.JSONDecodeError as err:
         # gh pr checks prints plain text when a PR has no checks. Any non-JSON
         # result from that call is an empty check list.
-        if allow_failure_json:
+        if allow_failure_json and no_checks_branch is None:
             return []
         raise RuntimeError("gh request did not return valid JSON") from err
     return value
@@ -104,12 +112,24 @@ class Authorizer:
 
 def collect_candidates(
     inline: list[dict], reviews: list[dict], conversation: list[dict],
-    threads: dict[int, dict], agent_login: str, authorize,
+    threads: dict[int, dict], agent_login: str, authorize, *, plan_review: bool = False,
 ) -> tuple[list[dict], dict[str, int]]:
     """Filter a single snapshot; never mutate shell state or refetch per item."""
     def bot_reply(comment: dict) -> bool:
         login = (comment.get("user") or {}).get("login", "")
-        return is_bot_reply(login, comment.get("body", ""), agent_login)
+        body = "" if plan_review else comment.get("body", "")
+        return is_bot_reply(login, body, agent_login)
+
+    # Conversation replies to issue comments or review bodies carry the exact
+    # target. A reply about one item must not hide older, unrelated feedback.
+    planning_replies = {}
+    if plan_review:
+        for comment in conversation:
+            login = (comment.get("user") or {}).get("login", "")
+            marker = PLAN_REPLY_PATTERN.search((comment.get("body") or "").rstrip())
+            if normalized_login(login) == normalized_login(agent_login) and marker:
+                planning_replies[comment["id"]] = (marker[1], int(marker[2]))
+    answered = set(planning_replies.values())
 
     latest_inline_reply: dict[int, str] = {}
     for comment in inline:
@@ -123,12 +143,13 @@ def collect_candidates(
             comment["created_at"]
             for comments in (inline, conversation)
             for comment in comments
-            if bot_reply(comment)
+            if bot_reply(comment) and (comments is inline or comment["id"] not in planning_replies)
         ),
         default="",
     )
     latest_conversation_reply = max(
-        (c["created_at"] for c in conversation if bot_reply(c)), default="",
+        (c["created_at"] for c in conversation if bot_reply(c) and c["id"] not in planning_replies),
+        default="",
     )
 
     candidates = []
@@ -173,7 +194,7 @@ def collect_candidates(
                 replied_at = latest_conversation_reply
                 created_at = comment["created_at"]
 
-            if replied_at and replied_at > created_at:
+            if (kind, comment["id"]) in answered or (replied_at and replied_at > created_at):
                 skipped["replied"] += 1
                 continue
             if not authorize(login):
@@ -189,6 +210,8 @@ def collect_candidates(
                     line=comment.get("line"), original_line=comment.get("original_line"),
                     diff_hunk=comment.get("diff_hunk", ""),
                 )
+                if plan_review:
+                    candidate["thread_root_id"] = root
             candidates.append(candidate)
     return candidates, dict(skipped)
 
@@ -219,7 +242,9 @@ def validate_checks(value: Any) -> list[dict]:
 def collect_snapshot(repo: str, number: int | None, context: dict) -> dict:
     owner, repo_name = repo.split("/")
     pr_args = [str(number)] if number is not None else []
-    metadata = run_gh(["pr", "view", *pr_args, "--repo", repo, "--json", "number,headRefOid,labels"])
+    planning = context.get("plan_review") is True
+    fields = "number,headRefOid,labels,headRefName" if planning else "number,headRefOid,labels"
+    metadata = run_gh(["pr", "view", *pr_args, "--repo", repo, "--json", fields])
     number = metadata["number"]
     head = metadata["headRefOid"]
     labels = metadata["labels"]
@@ -239,14 +264,18 @@ def collect_snapshot(repo: str, number: int | None, context: dict) -> dict:
     threads = fetch_threads(owner, repo_name, number)
     candidates, skipped = collect_candidates(
         inline, reviews, conversation, threads, agent, Authorizer(owner, repo_name),
+        plan_review=planning,
     )
 
-    # gh pr checks returns nonzero for failing or pending checks, and plain
-    # text when a PR has no checks. JSON is the check list. Non-JSON means
-    # there are no checks.
-    checks = validate_checks(run_gh([
-        "pr", "checks", str(number), "--repo", repo, "--json", "name,state,bucket,link",
-    ], allow_failure_json=True))
+    check_args = ["pr", "checks", str(number), "--repo", repo, "--json", "name,state,bucket,link"]
+    if planning:
+        # A docs-only PR can legitimately have no checks. Other lookup failures
+        # must not be treated as an empty check list in the publishing workflow.
+        checks = validate_checks(run_gh(
+            check_args, allow_failure_json=True, no_checks_branch=metadata["headRefName"],
+        ))
+    else:
+        checks = validate_checks(run_gh(check_args, allow_failure_json=True))
     failing = filter_checks(checks) + label_checks(labels)
     final_head = run_gh(["pr", "view", str(number), "--repo", repo, "--json", "headRefOid"])["headRefOid"]
     if final_head != head:
