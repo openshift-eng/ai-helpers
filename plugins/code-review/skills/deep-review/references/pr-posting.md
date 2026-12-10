@@ -130,13 +130,16 @@ diff), check whether you already have a PENDING review on the PR
 before doing anything else (GitHub allows only one per user per PR):
 
 ```bash
-ME=$(gh api user --jq '.login')
+ME=$(gh api user --jq '.login') && [ -n "$ME" ] \
+  || { echo "Lookup failed: could not resolve gh user" >&2; exit 1; }
 gh api --paginate "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews" \
-  --jq ".[] | select(.state == \"PENDING\" and .user.login == \"$ME\") | .id"
+  --jq ".[] | select(.state == \"PENDING\" and .user.login == \"$ME\") | .id" \
+  || { echo "Lookup failed: could not list reviews" >&2; exit 1; }
 ```
 
-If it prints an ID, do not create again; ask the user whether that
-review is from this run. If it prints nothing, move the offending
+If the lookup fails, stop and report it; do not create again. If it
+prints an ID, do not create again; ask the user whether that review
+is from this run. If it succeeds and prints nothing, move the offending
 comments to the review body, re-run the preflight, and make one final
 create attempt. Never retry with an `event` field or with an empty
 `comments` array.
@@ -160,10 +163,18 @@ echo "Verification OK: review $REVIEW_ID, $ACTUAL_COMMENTS inline comments"
 
 Proceed to Step 6.3 only when this prints `Verification OK`. If the
 response file is missing or unparseable after a successful create,
-recover the ID with the PENDING-review query from Step 6.2c — do
-**not** create again. If verification fails, do not submit and do
-not create another review; report the mismatch with the review ID
-and offer to "drop" it (Step 6.3).
+recover the ID with the PENDING-review query from Step 6.2c and
+fetch that review into the response file — do **not** create again —
+then re-run this verification:
+
+```bash
+gh api "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews/<recovered ID>" \
+  > /tmp/deep-review-response.json
+```
+
+If verification fails, do not submit and do not create another
+review; report the mismatch with the review ID and offer to "drop"
+it (Step 6.3).
 
 ### Inline comment format
 
