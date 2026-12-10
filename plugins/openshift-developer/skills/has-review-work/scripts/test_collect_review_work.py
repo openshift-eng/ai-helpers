@@ -68,6 +68,38 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual([candidate["id"] for candidate in candidates], [2])
         self.assertEqual(skipped, {"replied": 1, "bot": 1, "unauthorized": 1})
 
+    def test_planning_inline_reply_covers_only_marked_feedback_on_its_thread(self):
+        inline = [
+            comment(10, line=10),
+            comment(11, "Please explain the compatibility impact", in_reply_to_id=10, line=10),
+            comment(20, "Please clarify the validation", line=20),
+            comment(21, "<!-- trt-plan-review: review_comment 10 -->\n"
+                        "<!-- trt-plan-review: review_comment 20 -->",
+                    login="review-agent[bot]", in_reply_to_id=10, time="2026-10-02T14:00:00Z"),
+            comment(22, "A reply about the plan\n<!-- trt-plan-review: review_comment 11 -->",
+                    login="review-agent", in_reply_to_id=10, time="2026-10-02T14:05:00Z", line=10),
+        ]
+        reviews = [
+            comment(30, state="CHANGES_REQUESTED", submitted_at="2026-10-02T13:00:00Z"),
+            comment(31, state="CHANGES_REQUESTED", submitted_at="2026-10-02T13:05:00Z"),
+        ]
+        conversation = [
+            comment(40),
+            comment(41, "An older unmarked reply", login="review-agent[bot]", time="2026-10-02T14:10:00Z"),
+            comment(42, "Updated.\n<!-- trt-plan-review: review 31 -->",
+                    login="review-agent[bot]", time="2026-10-02T14:15:00Z"),
+        ]
+        threads = {n: thread(n) for n in (10, 20)}
+        candidates, skipped = collect_candidates(
+            inline, reviews, conversation, threads, "review-agent[bot]",
+            lambda login: login == "reviewer", plan_review=True,
+        )
+        self.assertEqual([candidate["id"] for candidate in candidates], [11, 20, 30, 40])
+        self.assertEqual(skipped, {"replied": 2, "bot": 3, "unauthorized": 1})
+
+        ordinary, _ = self.collect(inline, reviews, conversation, threads)
+        self.assertEqual([candidate["id"] for candidate in ordinary], [20])
+
     def test_human_followup_in_answered_thread_remains_eligible(self):
         inline = [
             comment(1, line=10),

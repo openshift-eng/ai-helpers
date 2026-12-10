@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter
 import contextlib
+from heapq import merge
 from html import unescape
 import io
 import json
@@ -31,12 +32,12 @@ NO_NEW_EM_DASHES = {
 }
 KEY = r"[A-Z][A-Z0-9]*-[1-9][0-9]*"
 SHA = r"[0-9a-f]{40}"
-URL = re.compile(r"(?i)\b(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>\[\]()]+")
-# Protocol-relative links can resolve outside GitHub too. Decode escaping
-# before checking Jira excerpts or newly introduced link text.
-EXTERNAL_URL = re.compile(
-    r"(?i)(?:\b[a-z][a-z0-9+.-]*://|(?<![\w:/])//|\bwww\.|\bmailto:)[^\s<>\[\]()\"']+",
-)
+SCHEME_RUN = re.compile(r"[a-z0-9+.-]+", re.IGNORECASE)
+SCHEME_START = re.compile(r"\b[a-z]", re.IGNORECASE)
+URL_PREFIX = re.compile(r"\bwww\.", re.IGNORECASE)
+EXTERNAL_URL_PREFIX = re.compile(r"(?<![\w:/])//|\bwww\.|\bmailto:", re.IGNORECASE)
+URL_TAIL = re.compile(r"[^\s<>\[\]()]+")
+EXTERNAL_URL_TAIL = re.compile(r"[^\s<>\[\]()\"']+")
 MAX_DOCUMENT = 80_000
 STATE = "plan-review-selection.json"
 
@@ -67,9 +68,30 @@ def git(directory, *args, data=None, message="Git could not verify the candidate
     )
 
 
+def scheme_prefixes(text):
+    # Find each maximal run once, checking for the delimiter before looking
+    # for a valid scheme start within that run.
+    for run in SCHEME_RUN.finditer(text):
+        if text.startswith("://", run.end()):
+            start = SCHEME_START.search(text, run.start(), run.end())
+            if start:
+                yield start.start(), run.end() + 3
+
+
+def urls(text, prefix=URL_PREFIX, tail=URL_TAIL):
+    end = 0
+    for start, prefix_end in merge(scheme_prefixes(text), (m.span() for m in prefix.finditer(text))):
+        if start >= end:
+            match = tail.match(text, prefix_end)
+            if match:
+                end = match.end()
+                yield text[start:end]
+
+
 def external_urls(text):
+    # Decode escapes before checking for absolute and protocol-relative links.
     decoded = unquote(unescape(text))
-    return EXTERNAL_URL.findall(decoded.replace("\\/", "/"))
+    return urls(decoded.replace("\\/", "/"), EXTERNAL_URL_PREFIX, EXTERNAL_URL_TAIL)
 
 
 def issue_context(shared):
@@ -104,7 +126,7 @@ def issue_context(shared):
             value = fields[field]
             require(value is None or isinstance(value, str), "Unexpected Jira context format")
             content[field] = "\n".join(
-                line for line in (value or "").splitlines() if not external_urls(line)
+                line for line in (value or "").splitlines() if next(external_urls(line), None) is None
             )[:12000]
         context[role] = content
     return context, f"https://{origins[0].netloc}/browse/"
@@ -138,7 +160,7 @@ def select_pr(upstream, fork, login, context, jira_browse, explicit):
     # the fallback labels. Generated HTML comment blocks are not evidence.
     body = re.sub(r"<!--.*?(?:-->|$)", "", pr["body"] or "", flags=re.DOTALL)
     lines = body.splitlines()
-    links = set(URL.findall(body))
+    links = set(urls(body))
     expected = {
         "Planning subtask: ": planning,
         "Fixes: ": planning,
@@ -222,8 +244,6 @@ def model_result(inputs, model):
     skill = (SKILL / "SKILL.md").read_text()
     section = skill.split("## CI planning review contract (version 1)\n", 1)[1]
     instructions = section.split("## Implementation\n", 1)[0]
-    triage = skill.split("### Step 2: Categorize and Prioritize Comments\n", 1)[1]
-    triage = triage.split("### Step 3:", 1)[0]
     with tempfile.TemporaryDirectory(prefix="plan-review-model-") as home:
         # A fresh CWD and HOME, no inherited credential or tool configuration, and
         # no registered tools. The process receives only Vertex auth and text.
@@ -245,7 +265,7 @@ def model_result(inputs, model):
             "--tools", "", "--disable-slash-commands", "--strict-mcp-config",
             "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "",
             "--no-chrome", "--no-session-persistence", "--model", model,
-            "--output-format", "text", "--system-prompt", instructions + "\n" + triage,
+            "--output-format", "text", "--system-prompt", instructions,
         ], cwd=home, env=env, data=json.dumps(inputs).encode(), timeout=300,
             message="Tool-free planning review worker failed or is unavailable")
     return json.loads(output)
@@ -339,7 +359,7 @@ def publish(directory, selected, commit, fixed, candidates, refresh_selection, l
         snapshot = review_snapshot(upstream, pr, login)
         require(snapshot["head_ref_oid"] == commit, "Published head changed before reply delivery")
         eligible = {(c["type"], c["id"]): c for c in snapshot["comment_candidates"]}
-        replied = set()
+        deliveries = {}
         for kind, comment_id in fixed:
             key = (kind, comment_id)
             comment = eligible.get(key)
@@ -349,17 +369,17 @@ def publish(directory, selected, commit, fixed, candidates, refresh_selection, l
                 continue
             if kind == "review_comment":
                 thread = comment["thread_id"]
-                if thread in replied:
-                    continue
-                replied.add(thread)
                 root = comment["thread_root_id"]
                 require(type(root) is int and root > 0, "Invalid review thread root")
                 endpoint = f"repos/{upstream}/pulls/{pr}/comments/{root}/replies"
+                delivery = (kind, thread)
             else:
                 endpoint = f"repos/{upstream}/issues/{pr}/comments"
+                delivery = key
+            deliveries.setdefault(delivery, (endpoint, []))[1].append(key)
+        for endpoint, targets in deliveries.values():
             body = "Updated the planning document to address this feedback.\n\n---\n*AI-assisted response*"
-            if kind != "review_comment":
-                body += "\n" + PLAN_REPLY_MARKER.format(kind, comment_id)
+            body += "".join("\n" + PLAN_REPLY_MARKER.format(kind, comment_id) for kind, comment_id in targets)
             run_gh(["api", "--method", "POST", endpoint, "-f", f"body={body}"])
     except (Stop, RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as err:
         raise Stop("Push completed. Inspect the PR head and review threads before retrying replies.") from err

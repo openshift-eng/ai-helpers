@@ -183,6 +183,21 @@ class PlanReviewTests(unittest.TestCase):
             with self.subTest(link=link), self.assertRaisesRegex(review.Stop, "external URL"):
                 review.validate_document(UPSTREAM, DOCUMENT, REVISION + f"[reference]({link})\n")
 
+    def test_url_scanners_preserve_supported_link_forms_and_boundaries(self):
+        text = (
+            "See notes.txt and the [project](https://example.invalid/project). "
+            "Use git+ssh://example.invalid/source, www.example.invalid, "
+            "or <mailto:fixture@example.invalid>. The [guide](//example.invalid/help) is available."
+        )
+        common = [
+            "https://example.invalid/project",
+            "git+ssh://example.invalid/source,",
+            "www.example.invalid,",
+        ]
+        self.assertEqual(list(review.urls(text)), common)
+        self.assertEqual(list(review.external_urls(text)),
+                         common + ["mailto:fixture@example.invalid", "//example.invalid/help"])
+
     def test_retry_rejects_a_changed_path_even_when_the_full_diff_is_one_file(self):
         review.run(self.explicit)
         (self.source / PATH).rename(self.source / "docs/plans/syn-41-different-slug-plan.md")
@@ -264,7 +279,34 @@ class PlanReviewTests(unittest.TestCase):
         self.assertEqual(flags[flags.index("--tools") + 1], "")
         self.assertIn("--strict-mcp-config", flags)
         self.assertIn("--no-session-persistence", flags)
+        instructions = flags[flags.index("--system-prompt") + 1]
+        self.assertIn("Triage the supplied feedback without tools or confirmation", instructions)
+        self.assertIn("Return JSON only", instructions)
+        self.assertNotIn("### Step 2:", instructions)
+        self.assertNotIn("is_slash_command_only.py", instructions)
         self.assertTrue({"GH_TOKEN", "GH_FORK_TOKEN", "SHARED_DIR"}.isdisjoint(command.call_args.kwargs["env"]))
+
+    def test_one_thread_reply_lists_each_fixed_target(self):
+        original = {"upstream": UPSTREAM, "pr": 12, "head_ref": "planning", "head_sha": self.head_sha,
+                    "fork": FORK}
+        candidate_sha = "a" * 40
+        candidates = [CANDIDATE, dict(CANDIDATE, id=19), dict(CANDIDATE, id=20)]
+        fixed = [("review_comment", 18), ("review_comment", 20)]
+        snapshots = [
+            {"head_ref_oid": sha, "comment_candidates": candidates} for sha in (self.head_sha, candidate_sha)
+        ]
+        refreshes = iter((original, dict(original, head_sha=candidate_sha)))
+        with patch.object(review, "review_snapshot", side_effect=snapshots), \
+             patch.object(review, "git"), patch.object(review, "run_gh") as gh:
+            review.publish(self.root, original, candidate_sha, fixed, candidates,
+                           lambda: next(refreshes), LOGIN, original)
+        gh.assert_called_once()
+        request = gh.call_args.args[0]
+        self.assertEqual(request[3], f"repos/{UPSTREAM}/pulls/12/comments/17/replies")
+        self.assertEqual(request[-1].splitlines()[-2:], [
+            "<!-- trt-plan-review: review_comment 18 -->",
+            "<!-- trt-plan-review: review_comment 20 -->",
+        ])
 
 
 if __name__ == "__main__":

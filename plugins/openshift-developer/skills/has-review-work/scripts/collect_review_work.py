@@ -28,7 +28,7 @@ from check_replied import is_bot_reply, normalized_login, paginated_items
 GH_TIMEOUT = 30
 MAX_COMMENT_BODY_LENGTH = 5000
 PLAN_REPLY_MARKER = "<!-- trt-plan-review: {} {} -->"
-PLAN_REPLY_PATTERN = re.compile(r"<!-- trt-plan-review: (issue_comment|review) ([1-9][0-9]*) -->$")
+PLAN_REPLY_PATTERN = re.compile(r"<!-- trt-plan-review: (issue_comment|review|review_comment) ([1-9][0-9]*) -->")
 THREAD_QUERY = """
 query($owner:String!,$repo:String!,$number:Int!,$endCursor:String) {
   repository(owner:$owner, name:$repo) {
@@ -110,27 +110,28 @@ class Authorizer:
         return self.cache[key]
 
 
-def collect_candidates(
-    inline: list[dict], reviews: list[dict], conversation: list[dict],
-    threads: dict[int, dict], agent_login: str, authorize, *, plan_review: bool = False,
-) -> tuple[list[dict], dict[str, int]]:
-    """Filter a single snapshot; never mutate shell state or refetch per item."""
-    def bot_reply(comment: dict) -> bool:
-        login = (comment.get("user") or {}).get("login", "")
-        body = "" if plan_review else comment.get("body", "")
-        return is_bot_reply(login, body, agent_login)
+def planning_reply_targets(inline, conversation, agent_login):
+    """Read trailing target markers from replies by the configured GitHub App."""
+    answered = set()
+    for replies, inline_reply in ((inline, True), (conversation, False)):
+        for reply in replies:
+            login = (reply.get("user") or {}).get("login", "")
+            if not login or login.lower() != agent_login.lower():
+                continue
+            root = reply.get("in_reply_to_id") if inline_reply else None
+            if inline_reply and (type(root) is not int or root < 1):
+                continue
+            for line in reversed((reply.get("body") or "").rstrip().splitlines()):
+                marker = PLAN_REPLY_PATTERN.fullmatch(line)
+                if not marker:
+                    break
+                kind, target = marker.groups()
+                if inline_reply == (kind == "review_comment"):
+                    answered.add((kind, int(target), root))
+    return answered
 
-    # Conversation replies to issue comments or review bodies carry the exact
-    # target. A reply about one item must not hide older, unrelated feedback.
-    planning_replies = {}
-    if plan_review:
-        for comment in conversation:
-            login = (comment.get("user") or {}).get("login", "")
-            marker = PLAN_REPLY_PATTERN.search((comment.get("body") or "").rstrip())
-            if normalized_login(login) == normalized_login(agent_login) and marker:
-                planning_replies[comment["id"]] = (marker[1], int(marker[2]))
-    answered = set(planning_replies.values())
 
+def ordinary_reply_times(inline, conversation, bot_reply):
     latest_inline_reply: dict[int, str] = {}
     for comment in inline:
         if bot_reply(comment):
@@ -138,19 +139,32 @@ def collect_candidates(
             latest_inline_reply[root] = max(
                 latest_inline_reply.get(root, ""), comment["created_at"],
             )
-    latest_bot_reply = max(
-        (
-            comment["created_at"]
-            for comments in (inline, conversation)
-            for comment in comments
-            if bot_reply(comment) and (comments is inline or comment["id"] not in planning_replies)
-        ),
-        default="",
-    )
     latest_conversation_reply = max(
-        (c["created_at"] for c in conversation if bot_reply(c) and c["id"] not in planning_replies),
-        default="",
+        (c["created_at"] for c in conversation if bot_reply(c)), default="",
     )
+    latest_bot_reply = max(latest_conversation_reply, max(latest_inline_reply.values(), default=""))
+    return latest_inline_reply, latest_bot_reply, latest_conversation_reply
+
+
+def collect_candidates(
+    inline: list[dict], reviews: list[dict], conversation: list[dict],
+    threads: dict[int, dict], agent_login: str, authorize, *, plan_review: bool = False,
+) -> tuple[list[dict], dict[str, int]]:
+    """Filter a single snapshot; never mutate shell state or refetch per item."""
+    def bot_reply(comment: dict) -> bool:
+        login = (comment.get("user") or {}).get("login", "")
+        if plan_review:
+            return bool(login and login.lower() == agent_login.lower()) or is_bot_reply(login, "")
+        return is_bot_reply(login, comment.get("body", ""), agent_login)
+
+    if plan_review:
+        answered = planning_reply_targets(inline, conversation, agent_login)
+        latest_inline_reply, latest_bot_reply, latest_conversation_reply = {}, "", ""
+    else:
+        answered = set()
+        latest_inline_reply, latest_bot_reply, latest_conversation_reply = ordinary_reply_times(
+            inline, conversation, bot_reply,
+        )
 
     candidates = []
     skipped = Counter()
@@ -173,7 +187,7 @@ def collect_candidates(
                 skipped["empty_or_commands"] += 1
                 continue
 
-            thread = None
+            thread = root = None
             if kind == "review_comment":
                 if comment.get("line") is None and comment.get("original_line") is None:
                     skipped["orphaned"] += 1
@@ -194,7 +208,11 @@ def collect_candidates(
                 replied_at = latest_conversation_reply
                 created_at = comment["created_at"]
 
-            if (kind, comment["id"]) in answered or (replied_at and replied_at > created_at):
+            if plan_review:
+                already_replied = (kind, comment["id"], root) in answered
+            else:
+                already_replied = replied_at and replied_at > created_at
+            if already_replied:
                 skipped["replied"] += 1
                 continue
             if not authorize(login):
