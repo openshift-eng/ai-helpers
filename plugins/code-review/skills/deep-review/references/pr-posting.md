@@ -153,9 +153,10 @@ REVIEW_ID=$(jq -r '.id' /tmp/deep-review-response.json)
 REVIEW_STATE=$(jq -r '.state' /tmp/deep-review-response.json)
 [[ "$REVIEW_ID" =~ ^[0-9]+$ ]] || fail "no numeric review ID in response"
 [ "$REVIEW_STATE" = "PENDING" ] || fail "review state is $REVIEW_STATE, not PENDING"
-ACTUAL_COMMENTS=$(gh api --paginate \
+PAGE_COUNTS=$(gh api --paginate \
   "repos/$OWNER/$REPO/pulls/$PR_NUMBER/reviews/$REVIEW_ID/comments" \
-  --jq 'length' | jq -s 'add // 0')
+  --jq 'length') || fail "could not fetch review comments"
+ACTUAL_COMMENTS=$(printf '%s\n' "$PAGE_COUNTS" | jq -s 'add // 0')
 [ "$ACTUAL_COMMENTS" = "$EXPECTED_COMMENTS" ] \
   || fail "found $ACTUAL_COMMENTS inline comments, expected $EXPECTED_COMMENTS"
 echo "Verification OK: review $REVIEW_ID, $ACTUAL_COMMENTS inline comments"
