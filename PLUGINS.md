@@ -269,6 +269,7 @@ OLM (Operator Lifecycle Manager) plugin for operator management and debugging
 - **`/olm:status` `<operator-name> [namespace]`** - Get detailed status and health information for an operator
 - **`/olm:uninstall` `<operator-name> [namespace] [--remove-crds] [--remove-namespace]`** - Uninstall a day-2 operator and optionally remove its resources
 - **`/olm:upgrade` `<operator-name> [namespace] [--channel=<channel>] [--approve]`** - Update an operator to the latest version or switch channels
+- **`/olm:validate-olmv1` `<package-name> [--phase install|upgrade|migration|cleanup|all] [--namespace <ns>] [--profile <dir>]`** - Validate OLMv1 lifecycle support for an operator package on a live cluster
 
 See [plugins/olm/README.md](plugins/olm/README.md) for detailed documentation.
 
