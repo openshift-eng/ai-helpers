@@ -14,8 +14,11 @@ Output:
     JSON with check results including reason and any existing reply details.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
+import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -35,6 +38,27 @@ REPLY_SIGNATURES = (
     "*AI-assisted response*",
     "*AI-assisted response via Claude Code*",
 )
+
+# Keep the existing marker spelling so an exact reply can be recognized on retry.
+EXACT_REPLY_MARKER = "<!-- trt-plan-review: {} {} -->"
+EXACT_REPLY_PATTERN = re.compile(r"<!-- trt-plan-review: (issue_comment|review|review_comment) ([1-9][0-9]*) -->")
+
+
+def marked_reply_targets(body: str) -> set[tuple[str, int]]:
+    """Read only exact markers appended at the end of a reply."""
+    targets = set()
+    for line in reversed(body.rstrip().splitlines()):
+        marker = EXACT_REPLY_PATTERN.fullmatch(line)
+        if not marker:
+            break
+        kind, identifier = marker.groups()
+        targets.add((kind, int(identifier)))
+    return targets
+
+
+def is_exact_reply_author(login: str, agent_login: str) -> bool:
+    """Match the configured publisher's full login, including any bot suffix."""
+    return bool(login and agent_login and login.lower() == agent_login.lower())
 
 
 def run_gh(args: list[str]) -> Any:
@@ -82,6 +106,15 @@ def is_bot_reply(login: str, body: str, agent_login: str = "") -> bool:
     return False
 
 
+def reply_answers(
+    login: str, body: str, agent_login: str, target: tuple[str, int] | None, *, is_later: bool,
+) -> bool:
+    markers = marked_reply_targets(body)
+    if markers:
+        return is_exact_reply_author(login, agent_login) and target in markers
+    return is_later and is_bot_reply(login, body, agent_login)
+
+
 def check_review_thread(
     owner: str, repo: str, pr_number: int, thread_id: str, agent_login: str = "",
 ) -> dict:
@@ -98,6 +131,7 @@ def check_review_thread(
               comments(first: 100) {
                 nodes {
                   id
+                  databaseId
                   author { login }
                   body
                   createdAt
@@ -168,18 +202,25 @@ def check_review_thread(
     # Note: If a thread has >100 comments, we may need additional pagination
     # but this is extremely rare for review threads
     comments = target_thread["comments"]["nodes"]
-    latest_feedback = ""
+    feedback = max(
+        (comment for comment in reversed(comments)
+         if not is_bot_reply((comment.get("author") or {}).get("login", ""),
+                             comment.get("body") or "", agent_login)),
+        key=lambda comment: comment["createdAt"], default=None,
+    )
     latest_reply = None
-    for comment in comments:
-        author = comment["author"]["login"] if comment["author"] else ""
-        body = comment.get("body", "")
-        if is_bot_reply(author, body, agent_login):
-            if latest_reply is None or comment["createdAt"] > latest_reply[0]["createdAt"]:
-                latest_reply = (comment, author, body)
-        else:
-            latest_feedback = max(latest_feedback, comment["createdAt"])
+    if feedback:
+        feedback_id = feedback.get("databaseId")
+        for index, comment in enumerate(comments):
+            author = (comment.get("author") or {}).get("login", "")
+            body = comment.get("body") or ""
+            target = ("review_comment", feedback_id) if index and type(feedback_id) is int else None
+            if reply_answers(author, body, agent_login, target,
+                             is_later=comment["createdAt"] > feedback["createdAt"]):
+                if latest_reply is None or comment["createdAt"] > latest_reply[0]["createdAt"]:
+                    latest_reply = (comment, author, body)
 
-    if latest_reply and latest_feedback and latest_reply[0]["createdAt"] > latest_feedback:
+    if latest_reply:
         comment, author, body = latest_reply
         return {
             "safe_to_reply": False,
@@ -228,13 +269,11 @@ def check_issue_comment(
             "message": f"Comment {comment_id} not found"
         }
 
-    # Check for bot replies after this comment
+    target = ("issue_comment", int(comment_id))
     for comment in comments:
-        if comment["created_at"] <= target_time:
-            continue
         author = comment["user"]["login"] if comment.get("user") else ""
-        body = comment.get("body", "")
-        if is_bot_reply(author, body, agent_login):
+        body = comment.get("body") or ""
+        if reply_answers(author, body, agent_login, target, is_later=comment["created_at"] > target_time):
             return {
                 "safe_to_reply": False,
                 "reason": "bot_replied_after",
@@ -281,21 +320,23 @@ def check_review(
         f"repos/{owner}/{repo}/pulls/{pr_number}/comments"
     )
 
-    for comment in (conversation or []) + (inline or []):
-        if comment.get("created_at", "") <= submitted_at:
-            continue
-        author = comment["user"]["login"] if comment.get("user") else ""
-        body = comment.get("body", "")
-        if is_bot_reply(author, body, agent_login):
-            return {
-                "safe_to_reply": False,
-                "reason": "bot_replied_after",
-                "existing_reply": {
-                    "author": author,
-                    "created_at": comment["created_at"],
-                    "body_preview": body[:200] if body else ""
+    # Exact review-body replies belong in the conversation. Unmarked inline
+    # replies may still count under the historical timestamp heuristic.
+    for replies, target in ((conversation, ("review", int(review_id))), (inline, None)):
+        for comment in replies:
+            author = comment["user"]["login"] if comment.get("user") else ""
+            body = comment.get("body") or ""
+            if reply_answers(author, body, agent_login, target,
+                             is_later=comment.get("created_at", "") > submitted_at):
+                return {
+                    "safe_to_reply": False,
+                    "reason": "bot_replied_after",
+                    "existing_reply": {
+                        "author": author,
+                        "created_at": comment["created_at"],
+                        "body_preview": body[:200] if body else ""
+                    }
                 }
-            }
 
     return {
         "safe_to_reply": True,
@@ -332,18 +373,19 @@ def check_review_comment(
         }
 
     # GitHub points every reply at the thread root, even when the feedback being
-    # handled is a child comment. Normalize both sides to that root and only
-    # count replies newer than the specific target so later human follow-ups
-    # remain eligible.
+    # handled is a child comment. Check the thread independently of the
+    # exact marker's feedback ID.
     target_root_id = int(target_comment.get("in_reply_to_id") or target_comment["id"])
     target_time = target_comment["created_at"]
+    feedback = ("review_comment", int(comment_id))
     for comment in comments:
         comment_root_id = int(comment.get("in_reply_to_id") or comment["id"])
-        if comment_root_id != target_root_id or comment["created_at"] <= target_time:
+        if comment_root_id != target_root_id:
             continue
         author = comment["user"]["login"] if comment.get("user") else ""
-        body = comment.get("body", "")
-        if is_bot_reply(author, body, agent_login):
+        body = comment.get("body") or ""
+        target = feedback if comment.get("in_reply_to_id") else None
+        if reply_answers(author, body, agent_login, target, is_later=comment["created_at"] > target_time):
             return {
                 "safe_to_reply": False,
                 "reason": "bot_already_replied",

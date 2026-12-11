@@ -52,6 +52,58 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(candidates[0]["original_line"], 30)
         self.assertEqual(skipped["replied"], 1)
 
+    def test_planning_dedup_requires_bot_identity_and_matches_the_target(self):
+        conversation = [
+            comment(1),
+            comment(2, "This separate request is still open"),
+            comment(3, "Updated.\n*AI-assisted response*\n<!-- trt-plan-review: issue_comment 1 -->",
+                    login="review-agent[bot]", time="2026-10-02T14:00:00Z"),
+            comment(4, "*AI-assisted response*\n<!-- trt-plan-review: issue_comment 2 -->",
+                    login="stranger", time="2026-10-02T15:00:00Z"),
+        ]
+        candidates, skipped = collect_candidates(
+            [], [], conversation, {}, "review-agent[bot]", lambda login: login == "reviewer",
+            exact_replies=True,
+        )
+        self.assertEqual([candidate["id"] for candidate in candidates], [2])
+        self.assertEqual(skipped, {"replied": 1, "bot": 1, "unauthorized": 1})
+
+    def test_planning_inline_reply_covers_only_marked_feedback_on_its_thread(self):
+        inline = [
+            comment(10, line=10),
+            comment(11, "Please explain the compatibility impact", in_reply_to_id=10, line=10),
+            comment(20, "Please clarify the validation", line=20),
+            comment(21, "<!-- trt-plan-review: review_comment 10 -->\n"
+                        "<!-- trt-plan-review: review_comment 20 -->",
+                    login="review-agent[bot]", in_reply_to_id=10, time="2026-10-02T14:00:00Z"),
+            comment(22, "A reply about the plan\n<!-- trt-plan-review: review_comment 11 -->",
+                    login="review-agent", in_reply_to_id=10, time="2026-10-02T14:05:00Z", line=10),
+        ]
+        reviews = [
+            comment(30, state="CHANGES_REQUESTED", submitted_at="2026-10-02T13:00:00Z"),
+            comment(31, state="CHANGES_REQUESTED", submitted_at="2026-10-02T13:05:00Z"),
+        ]
+        conversation = [
+            comment(40),
+            comment(41, "An older unmarked reply", login="review-agent[bot]", time="2026-10-02T14:10:00Z"),
+            comment(42, "Updated.\n<!-- trt-plan-review: review 31 -->",
+                    login="review-agent[bot]", time="2026-10-02T14:15:00Z"),
+        ]
+        threads = {n: thread(n) for n in (10, 20)}
+        candidates, skipped = collect_candidates(
+            inline, reviews, conversation, threads, "review-agent[bot]",
+            lambda login: login == "reviewer", exact_replies=True,
+        )
+        self.assertEqual([candidate["id"] for candidate in candidates], [11, 20, 30, 40])
+        self.assertEqual(skipped, {"replied": 2, "bot": 3, "unauthorized": 1})
+
+        ordinary, _ = self.collect(inline, reviews, conversation, threads)
+        self.assertEqual([candidate["id"] for candidate in ordinary], [11, 20])
+        # Without the historical unmarked reply, both modes keep every
+        # unrelated item, including the review body and conversation comment.
+        ordinary, _ = self.collect(inline, reviews, [conversation[0], conversation[2]], threads)
+        self.assertEqual([candidate["id"] for candidate in ordinary], [11, 20, 30, 40])
+
     def test_human_followup_in_answered_thread_remains_eligible(self):
         inline = [
             comment(1, line=10),
@@ -316,6 +368,37 @@ class ApiTests(unittest.TestCase):
 
 
 class SnapshotTests(unittest.TestCase):
+    @patch("collect_review_work.fetch_threads", return_value={})
+    @patch("collect_review_work.paginated_items", return_value=[])
+    @patch("collect_review_work.run_gh")
+    def test_comments_only_uses_the_same_intake_without_check_queries(self, run, items, _threads):
+        run.side_effect = [{"number": 184, "headRefOid": HEAD, "labels": []}, {"headRefOid": HEAD}]
+        snapshot = collect_snapshot("org/repo", 184, {"agent_login": "review-agent[bot]"}, comments_only=True)
+        self.assertEqual(snapshot, {"head_ref_oid": HEAD, "comment_candidates": [], "skipped": {}})
+        self.assertEqual(items.call_count, 3)
+        self.assertEqual(run.call_count, 2)
+
+    @patch("collect_review_work.Authorizer", return_value=lambda login: login == "reviewer")
+    @patch("collect_review_work.fetch_threads", return_value={})
+    @patch("collect_review_work.paginated_items")
+    @patch("collect_review_work.run_gh")
+    def test_implementation_intake_preserves_actionable_approval_body(self, run, items, _threads, _authorize):
+        metadata = {"number": 184, "headRefOid": HEAD, "labels": []}
+        run.side_effect = [metadata, {"headRefOid": HEAD}, metadata, [], {"headRefOid": HEAD}]
+        approval = comment(10, "Please clarify the compatibility note.", state="APPROVED",
+                           submitted_at="2026-10-02T13:00:00Z")
+        pending = dict(approval, id=11, state="PENDING")
+        items.side_effect = [[], [approval, pending], [], [], [approval, pending], []]
+        context = {"agent_login": "review-agent[bot]"}
+
+        worker = collect_snapshot("org/repo", 184, context, comments_only=True)
+        gate = collect_snapshot("org/repo", 184, context)
+
+        self.assertEqual([item["id"] for item in worker["comment_candidates"]], [10])
+        self.assertEqual(worker["skipped"], {"review_state": 1})
+        self.assertEqual(gate["comment_candidates"], [])
+        self.assertEqual(gate["skipped"], {"review_state": 2})
+
     @patch("collect_review_work.fetch_threads", return_value={})
     @patch("collect_review_work.paginated_items", return_value=[])
     @patch("collect_review_work.run_gh")

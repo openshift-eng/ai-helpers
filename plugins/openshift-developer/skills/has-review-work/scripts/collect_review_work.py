@@ -23,7 +23,9 @@ from is_slash_command_only import is_slash_command_only
 # Reuse the worker's authorization policy and historical reply signatures.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "address-review-pr" / "scripts"))
 import check_authorized
-from check_replied import is_bot_reply, normalized_login, paginated_items
+from check_replied import (
+    is_bot_reply, is_exact_reply_author, marked_reply_targets, normalized_login, paginated_items,
+)
 
 GH_TIMEOUT = 30
 MAX_COMMENT_BODY_LENGTH = 5000
@@ -102,34 +104,60 @@ class Authorizer:
         return self.cache[key]
 
 
-def collect_candidates(
-    inline: list[dict], reviews: list[dict], conversation: list[dict],
-    threads: dict[int, dict], agent_login: str, authorize,
-) -> tuple[list[dict], dict[str, int]]:
-    """Filter a single snapshot; never mutate shell state or refetch per item."""
-    def bot_reply(comment: dict) -> bool:
-        login = (comment.get("user") or {}).get("login", "")
-        return is_bot_reply(login, comment.get("body", ""), agent_login)
+def exact_reply_targets(inline, conversation, agent_login):
+    """Read trailing target markers from replies by the explicitly trusted author."""
+    answered = set()
+    for replies, inline_reply in ((inline, True), (conversation, False)):
+        for reply in replies:
+            login = (reply.get("user") or {}).get("login", "")
+            if not is_exact_reply_author(login, agent_login):
+                continue
+            root = reply.get("in_reply_to_id") if inline_reply else None
+            if inline_reply and (type(root) is not int or root < 1):
+                continue
+            for kind, target in marked_reply_targets(reply.get("body") or ""):
+                if inline_reply == (kind == "review_comment"):
+                    answered.add((kind, target, root))
+    return answered
+
+
+def ordinary_reply_times(inline, conversation, bot_reply):
+    def unmarked_bot_reply(comment):
+        return bot_reply(comment) and not marked_reply_targets(comment.get("body") or "")
 
     latest_inline_reply: dict[int, str] = {}
     for comment in inline:
-        if bot_reply(comment):
+        if unmarked_bot_reply(comment):
             root = comment.get("in_reply_to_id") or comment["id"]
             latest_inline_reply[root] = max(
                 latest_inline_reply.get(root, ""), comment["created_at"],
             )
-    latest_bot_reply = max(
-        (
-            comment["created_at"]
-            for comments in (inline, conversation)
-            for comment in comments
-            if bot_reply(comment)
-        ),
-        default="",
-    )
     latest_conversation_reply = max(
-        (c["created_at"] for c in conversation if bot_reply(c)), default="",
+        (c["created_at"] for c in conversation if unmarked_bot_reply(c)), default="",
     )
+    latest_bot_reply = max(latest_conversation_reply, max(latest_inline_reply.values(), default=""))
+    return latest_inline_reply, latest_bot_reply, latest_conversation_reply
+
+
+def collect_candidates(
+    inline: list[dict], reviews: list[dict], conversation: list[dict],
+    threads: dict[int, dict], agent_login: str, authorize, *, exact_replies: bool = False,
+    include_approved: bool = False,
+) -> tuple[list[dict], dict[str, int]]:
+    """Filter a single snapshot; never mutate shell state or refetch per item."""
+    def bot_reply(comment: dict) -> bool:
+        login = (comment.get("user") or {}).get("login", "")
+        if exact_replies:
+            return is_exact_reply_author(login, agent_login) or is_bot_reply(login, "")
+        return is_bot_reply(login, comment.get("body", ""), agent_login)
+
+    answered = exact_reply_targets(inline, conversation, agent_login)
+    if exact_replies:
+        latest_inline_reply, latest_bot_reply, latest_conversation_reply = {}, "", ""
+    else:
+        latest_inline_reply, latest_bot_reply, latest_conversation_reply = ordinary_reply_times(
+            inline, conversation, bot_reply,
+        )
 
     candidates = []
     skipped = Counter()
@@ -142,9 +170,11 @@ def collect_candidates(
             if bot_reply(comment) or normalized_login(login) in check_authorized.IGNORED_ACCOUNTS:
                 skipped["bot"] += 1
                 continue
-            if kind == "review" and comment.get("state") in ("APPROVED", "PENDING"):
-                skipped["review_state"] += 1
-                continue
+            if kind == "review":
+                state = comment.get("state")
+                if state == "PENDING" or (state == "APPROVED" and not include_approved):
+                    skipped["review_state"] += 1
+                    continue
             if len(body) > MAX_COMMENT_BODY_LENGTH:
                 skipped["oversized"] += 1
                 continue
@@ -152,7 +182,7 @@ def collect_candidates(
                 skipped["empty_or_commands"] += 1
                 continue
 
-            thread = None
+            thread = root = None
             if kind == "review_comment":
                 if comment.get("line") is None and comment.get("original_line") is None:
                     skipped["orphaned"] += 1
@@ -173,7 +203,8 @@ def collect_candidates(
                 replied_at = latest_conversation_reply
                 created_at = comment["created_at"]
 
-            if replied_at and replied_at > created_at:
+            already_replied = (kind, comment["id"], root) in answered or (replied_at and replied_at > created_at)
+            if already_replied:
                 skipped["replied"] += 1
                 continue
             if not authorize(login):
@@ -189,6 +220,7 @@ def collect_candidates(
                     line=comment.get("line"), original_line=comment.get("original_line"),
                     diff_hunk=comment.get("diff_hunk", ""),
                 )
+                candidate["thread_root_id"] = root
             candidates.append(candidate)
     return candidates, dict(skipped)
 
@@ -216,17 +248,22 @@ def validate_checks(value: Any) -> list[dict]:
     return value
 
 
-def collect_snapshot(repo: str, number: int | None, context: dict) -> dict:
-    owner, repo_name = repo.split("/")
+def pull_metadata(repo, number):
     pr_args = [str(number)] if number is not None else []
     metadata = run_gh(["pr", "view", *pr_args, "--repo", repo, "--json", "number,headRefOid,labels"])
-    number = metadata["number"]
     head = metadata["headRefOid"]
-    labels = metadata["labels"]
-    if not isinstance(number, int) or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+    actual = metadata["number"]
+    if (type(actual) is not int or actual < 1 or (number is not None and actual != number)
+            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)):
         raise ValueError("PR metadata has an invalid number or head SHA")
-    validate_labels(labels)
-    agent = context.get("agent_login")
+    return metadata
+
+
+def review_comments(repo, number, agent=None, *, exact_replies=False, include_approved=False):
+    """Read and filter authorized review feedback without querying CI checks."""
+    owner, repo_name = repo.split("/")
+    if exact_replies and not agent:
+        raise ValueError("Exact reply matching needs a trusted author")
     if not agent:
         agent = run_gh(["api", "user"])["login"]
     if not isinstance(agent, str):
@@ -239,29 +276,41 @@ def collect_snapshot(repo: str, number: int | None, context: dict) -> dict:
     threads = fetch_threads(owner, repo_name, number)
     candidates, skipped = collect_candidates(
         inline, reviews, conversation, threads, agent, Authorizer(owner, repo_name),
+        exact_replies=exact_replies, include_approved=include_approved,
     )
+    return {"comment_candidates": candidates, "skipped": skipped}
 
-    # gh pr checks returns nonzero for failing or pending checks, and plain
-    # text when a PR has no checks. JSON is the check list. Non-JSON means
-    # there are no checks.
-    checks = validate_checks(run_gh([
-        "pr", "checks", str(number), "--repo", repo, "--json", "name,state,bucket,link",
-    ], allow_failure_json=True))
-    failing = filter_checks(checks) + label_checks(labels)
+
+def verify_head(repo, number, head):
     final_head = run_gh(["pr", "view", str(number), "--repo", repo, "--json", "headRefOid"])["headRefOid"]
     if final_head != head:
         raise RuntimeError("PR head changed during collection; retry")
-    return {
-        "head_ref_oid": head, "comment_candidates": candidates,
-        "ci_work": ci_decision(failing, head, context),
-        "failing_checks": failing, "skipped": skipped,
-    }
+
+
+def collect_snapshot(repo: str, number: int | None, context: dict, *, comments_only=False) -> dict:
+    metadata = pull_metadata(repo, number)
+    number = metadata["number"]
+    head = metadata["headRefOid"]
+    snapshot = {"head_ref_oid": head}
+    if not comments_only:
+        validate_labels(metadata["labels"])
+    # The ordinary review worker also reads actionable text attached to an
+    # approval. An approval alone does not wake the polling gate.
+    snapshot.update(review_comments(repo, number, context.get("agent_login"), include_approved=comments_only))
+    if not comments_only:
+        check_args = ["pr", "checks", str(number), "--repo", repo, "--json", "name,state,bucket,link"]
+        checks = validate_checks(run_gh(check_args, allow_failure_json=True))
+        failing = filter_checks(checks) + label_checks(metadata["labels"])
+        snapshot.update(ci_work=ci_decision(failing, head, context), failing_checks=failing)
+    verify_head(repo, number, head)
+    return snapshot
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pr", type=int)
     parser.add_argument("--repo")
+    parser.add_argument("--comments-only", action="store_true", help="Collect review feedback without querying CI")
     parser.add_argument("--context-stdin", action="store_true", help="Read optional caller context as JSON from stdin")
     args = parser.parse_args()
     try:
@@ -275,7 +324,10 @@ def main() -> int:
             raise ValueError("Repository must be owner/repo")
         if args.pr is not None and args.pr < 1:
             raise ValueError("PR number must be positive")
-        snapshot = collect_snapshot(repo, args.pr, context)
+        if args.comments_only:
+            snapshot = collect_snapshot(repo, args.pr, context, comments_only=True)
+        else:
+            snapshot = collect_snapshot(repo, args.pr, context)
     except (
         RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired,
         check_authorized.OwnersLookupError, check_authorized.OrgMembershipLookupError,

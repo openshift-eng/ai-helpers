@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
@@ -40,7 +40,7 @@ ALLOWED_LINK_HOSTS = frozenset(
 )
 MAX_WORKERS = 8
 
-FetchJson = Callable[[str], dict[str, Any] | None]
+FetchJson = Callable[[str], Optional[dict[str, Any]]]
 
 
 def fetch_json(url: str) -> dict[str, Any] | None:
