@@ -144,6 +144,7 @@ def ordinary_reply_times(inline, conversation, bot_reply):
 def collect_candidates(
     inline: list[dict], reviews: list[dict], conversation: list[dict],
     threads: dict[int, dict], agent_login: str, authorize, *, exact_replies: bool = False,
+    include_approved: bool = False,
 ) -> tuple[list[dict], dict[str, int]]:
     """Filter a single snapshot; never mutate shell state or refetch per item."""
     def bot_reply(comment: dict) -> bool:
@@ -172,9 +173,11 @@ def collect_candidates(
             if bot_reply(comment) or normalized_login(login) in check_authorized.IGNORED_ACCOUNTS:
                 skipped["bot"] += 1
                 continue
-            if kind == "review" and comment.get("state") in ("APPROVED", "PENDING"):
-                skipped["review_state"] += 1
-                continue
+            if kind == "review":
+                state = comment.get("state")
+                if state == "PENDING" or (state == "APPROVED" and not include_approved):
+                    skipped["review_state"] += 1
+                    continue
             if len(body) > MAX_COMMENT_BODY_LENGTH:
                 skipped["oversized"] += 1
                 continue
@@ -262,7 +265,7 @@ def pull_metadata(repo, number):
     return metadata
 
 
-def review_comments(repo, number, agent=None, *, exact_replies=False):
+def review_comments(repo, number, agent=None, *, exact_replies=False, include_approved=False):
     """Read and filter authorized review feedback without querying CI checks."""
     owner, repo_name = repo.split("/")
     if exact_replies and not agent:
@@ -279,7 +282,7 @@ def review_comments(repo, number, agent=None, *, exact_replies=False):
     threads = fetch_threads(owner, repo_name, number)
     candidates, skipped = collect_candidates(
         inline, reviews, conversation, threads, agent, Authorizer(owner, repo_name),
-        exact_replies=exact_replies,
+        exact_replies=exact_replies, include_approved=include_approved,
     )
     return {"comment_candidates": candidates, "skipped": skipped}
 
@@ -297,7 +300,9 @@ def collect_snapshot(repo: str, number: int | None, context: dict, *, comments_o
     snapshot = {"head_ref_oid": head}
     if not comments_only:
         validate_labels(metadata["labels"])
-    snapshot.update(review_comments(repo, number, context.get("agent_login")))
+    # The ordinary review worker also reads actionable text attached to an
+    # approval. An approval alone does not wake the polling gate.
+    snapshot.update(review_comments(repo, number, context.get("agent_login"), include_approved=comments_only))
     if not comments_only:
         check_args = ["pr", "checks", str(number), "--repo", repo, "--json", "name,state,bucket,link"]
         checks = validate_checks(run_gh(check_args, allow_failure_json=True))

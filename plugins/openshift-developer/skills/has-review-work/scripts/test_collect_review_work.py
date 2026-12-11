@@ -374,6 +374,27 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(items.call_count, 3)
         self.assertEqual(run.call_count, 2)
 
+    @patch("collect_review_work.Authorizer", return_value=lambda login: login == "reviewer")
+    @patch("collect_review_work.fetch_threads", return_value={})
+    @patch("collect_review_work.paginated_items")
+    @patch("collect_review_work.run_gh")
+    def test_implementation_intake_preserves_actionable_approval_body(self, run, items, _threads, _authorize):
+        metadata = {"number": 184, "headRefOid": HEAD, "labels": []}
+        run.side_effect = [metadata, {"headRefOid": HEAD}, metadata, [], {"headRefOid": HEAD}]
+        approval = comment(10, "Please clarify the compatibility note.", state="APPROVED",
+                           submitted_at="2026-10-02T13:00:00Z")
+        pending = dict(approval, id=11, state="PENDING")
+        items.side_effect = [[], [approval, pending], [], [], [approval, pending], []]
+        context = {"agent_login": "review-agent[bot]"}
+
+        worker = collect_snapshot("org/repo", 184, context, comments_only=True)
+        gate = collect_snapshot("org/repo", 184, context)
+
+        self.assertEqual([item["id"] for item in worker["comment_candidates"]], [10])
+        self.assertEqual(worker["skipped"], {"review_state": 1})
+        self.assertEqual(gate["comment_candidates"], [])
+        self.assertEqual(gate["skipped"], {"review_state": 2})
+
     @patch("collect_review_work.fetch_threads", return_value={})
     @patch("collect_review_work.paginated_items", return_value=[])
     @patch("collect_review_work.run_gh")
