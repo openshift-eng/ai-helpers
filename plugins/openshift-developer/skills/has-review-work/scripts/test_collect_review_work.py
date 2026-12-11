@@ -63,7 +63,7 @@ class CandidateTests(unittest.TestCase):
         ]
         candidates, skipped = collect_candidates(
             [], [], conversation, {}, "review-agent[bot]", lambda login: login == "reviewer",
-            plan_review=True,
+            exact_replies=True,
         )
         self.assertEqual([candidate["id"] for candidate in candidates], [2])
         self.assertEqual(skipped, {"replied": 1, "bot": 1, "unauthorized": 1})
@@ -92,7 +92,7 @@ class CandidateTests(unittest.TestCase):
         threads = {n: thread(n) for n in (10, 20)}
         candidates, skipped = collect_candidates(
             inline, reviews, conversation, threads, "review-agent[bot]",
-            lambda login: login == "reviewer", plan_review=True,
+            lambda login: login == "reviewer", exact_replies=True,
         )
         self.assertEqual([candidate["id"] for candidate in candidates], [11, 20, 30, 40])
         self.assertEqual(skipped, {"replied": 2, "bot": 3, "unauthorized": 1})
@@ -326,17 +326,6 @@ class ApiTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "valid JSON"):
             run_gh(["api", "anything"])
 
-    @patch("collect_review_work.subprocess.run")
-    def test_planning_checks_distinguish_an_empty_list_from_lookup_failure(self, run):
-        args = ["pr", "checks"]
-        run.return_value = subprocess.CompletedProcess([], 1, "", "no checks reported on the 'plan' branch")
-        self.assertEqual(run_gh(args, allow_failure_json=True, no_checks_branch="plan"), [])
-        run.return_value.stderr = "HTTP 403"
-        with self.assertRaisesRegex(RuntimeError, "valid JSON"):
-            run_gh(args, allow_failure_json=True, no_checks_branch="plan")
-        run.return_value.stdout = json.dumps([FAILURE])
-        self.assertEqual(run_gh(args, allow_failure_json=True, no_checks_branch="plan"), [FAILURE])
-
     @patch("collect_review_work.run_gh", return_value=[[{"id": 1}], [{"id": 2}]])
     def test_rest_pages_are_flattened(self, run):
         self.assertEqual(paginated_items("endpoint", run), [{"id": 1}, {"id": 2}])
@@ -375,6 +364,16 @@ class ApiTests(unittest.TestCase):
 
 
 class SnapshotTests(unittest.TestCase):
+    @patch("collect_review_work.fetch_threads", return_value={})
+    @patch("collect_review_work.paginated_items", return_value=[])
+    @patch("collect_review_work.run_gh")
+    def test_comments_only_uses_the_same_intake_without_check_queries(self, run, items, _threads):
+        run.side_effect = [{"number": 184, "headRefOid": HEAD, "labels": []}, {"headRefOid": HEAD}]
+        snapshot = collect_snapshot("org/repo", 184, {"agent_login": "review-agent[bot]"}, comments_only=True)
+        self.assertEqual(snapshot, {"head_ref_oid": HEAD, "comment_candidates": [], "skipped": {}})
+        self.assertEqual(items.call_count, 3)
+        self.assertEqual(run.call_count, 2)
+
     @patch("collect_review_work.fetch_threads", return_value={})
     @patch("collect_review_work.paginated_items", return_value=[])
     @patch("collect_review_work.run_gh")

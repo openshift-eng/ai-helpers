@@ -27,8 +27,9 @@ from check_replied import is_bot_reply, normalized_login, paginated_items
 
 GH_TIMEOUT = 30
 MAX_COMMENT_BODY_LENGTH = 5000
-PLAN_REPLY_MARKER = "<!-- trt-plan-review: {} {} -->"
-PLAN_REPLY_PATTERN = re.compile(r"<!-- trt-plan-review: (issue_comment|review|review_comment) ([1-9][0-9]*) -->")
+# Keep the existing marker spelling so an exact reply can be recognized on retry.
+EXACT_REPLY_MARKER = "<!-- trt-plan-review: {} {} -->"
+EXACT_REPLY_PATTERN = re.compile(r"<!-- trt-plan-review: (issue_comment|review|review_comment) ([1-9][0-9]*) -->")
 THREAD_QUERY = """
 query($owner:String!,$repo:String!,$number:Int!,$endCursor:String) {
   repository(owner:$owner, name:$repo) {
@@ -43,16 +44,10 @@ query($owner:String!,$repo:String!,$number:Int!,$endCursor:String) {
 """
 
 
-def run_gh(
-    args: list[str], *, allow_failure_json: bool = False, no_checks_branch: str | None = None,
-) -> Any:
+def run_gh(args: list[str], *, allow_failure_json: bool = False) -> Any:
     result = subprocess.run(
         ["gh", *args], capture_output=True, text=True, timeout=GH_TIMEOUT,
     )
-    if no_checks_branch is not None:
-        no_checks = f"no checks reported on the '{no_checks_branch}' branch"
-        if result.returncode == 1 and no_checks in (result.stderr.strip(), result.stdout.strip()):
-            return []
     if result.returncode and not allow_failure_json:
         raise RuntimeError(f"gh request failed (exit {result.returncode})")
     try:
@@ -60,7 +55,7 @@ def run_gh(
     except json.JSONDecodeError as err:
         # gh pr checks prints plain text when a PR has no checks. Any non-JSON
         # result from that call is an empty check list.
-        if allow_failure_json and no_checks_branch is None:
+        if allow_failure_json:
             return []
         raise RuntimeError("gh request did not return valid JSON") from err
     return value
@@ -110,8 +105,8 @@ class Authorizer:
         return self.cache[key]
 
 
-def planning_reply_targets(inline, conversation, agent_login):
-    """Read trailing target markers from replies by the configured GitHub App."""
+def exact_reply_targets(inline, conversation, agent_login):
+    """Read trailing target markers from replies by the explicitly trusted author."""
     answered = set()
     for replies, inline_reply in ((inline, True), (conversation, False)):
         for reply in replies:
@@ -122,7 +117,7 @@ def planning_reply_targets(inline, conversation, agent_login):
             if inline_reply and (type(root) is not int or root < 1):
                 continue
             for line in reversed((reply.get("body") or "").rstrip().splitlines()):
-                marker = PLAN_REPLY_PATTERN.fullmatch(line)
+                marker = EXACT_REPLY_PATTERN.fullmatch(line)
                 if not marker:
                     break
                 kind, target = marker.groups()
@@ -148,17 +143,17 @@ def ordinary_reply_times(inline, conversation, bot_reply):
 
 def collect_candidates(
     inline: list[dict], reviews: list[dict], conversation: list[dict],
-    threads: dict[int, dict], agent_login: str, authorize, *, plan_review: bool = False,
+    threads: dict[int, dict], agent_login: str, authorize, *, exact_replies: bool = False,
 ) -> tuple[list[dict], dict[str, int]]:
     """Filter a single snapshot; never mutate shell state or refetch per item."""
     def bot_reply(comment: dict) -> bool:
         login = (comment.get("user") or {}).get("login", "")
-        if plan_review:
+        if exact_replies:
             return bool(login and login.lower() == agent_login.lower()) or is_bot_reply(login, "")
         return is_bot_reply(login, comment.get("body", ""), agent_login)
 
-    if plan_review:
-        answered = planning_reply_targets(inline, conversation, agent_login)
+    if exact_replies:
+        answered = exact_reply_targets(inline, conversation, agent_login)
         latest_inline_reply, latest_bot_reply, latest_conversation_reply = {}, "", ""
     else:
         answered = set()
@@ -208,7 +203,7 @@ def collect_candidates(
                 replied_at = latest_conversation_reply
                 created_at = comment["created_at"]
 
-            if plan_review:
+            if exact_replies:
                 already_replied = (kind, comment["id"], root) in answered
             else:
                 already_replied = replied_at and replied_at > created_at
@@ -228,8 +223,7 @@ def collect_candidates(
                     line=comment.get("line"), original_line=comment.get("original_line"),
                     diff_hunk=comment.get("diff_hunk", ""),
                 )
-                if plan_review:
-                    candidate["thread_root_id"] = root
+                candidate["thread_root_id"] = root
             candidates.append(candidate)
     return candidates, dict(skipped)
 
@@ -257,19 +251,22 @@ def validate_checks(value: Any) -> list[dict]:
     return value
 
 
-def collect_snapshot(repo: str, number: int | None, context: dict) -> dict:
-    owner, repo_name = repo.split("/")
+def pull_metadata(repo, number):
     pr_args = [str(number)] if number is not None else []
-    planning = context.get("plan_review") is True
-    fields = "number,headRefOid,labels,headRefName" if planning else "number,headRefOid,labels"
-    metadata = run_gh(["pr", "view", *pr_args, "--repo", repo, "--json", fields])
-    number = metadata["number"]
+    metadata = run_gh(["pr", "view", *pr_args, "--repo", repo, "--json", "number,headRefOid,labels"])
     head = metadata["headRefOid"]
-    labels = metadata["labels"]
-    if not isinstance(number, int) or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+    actual = metadata["number"]
+    if (type(actual) is not int or actual < 1 or (number is not None and actual != number)
+            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)):
         raise ValueError("PR metadata has an invalid number or head SHA")
-    validate_labels(labels)
-    agent = context.get("agent_login")
+    return metadata
+
+
+def review_comments(repo, number, agent=None, *, exact_replies=False):
+    """Read and filter authorized review feedback without querying CI checks."""
+    owner, repo_name = repo.split("/")
+    if exact_replies and not agent:
+        raise ValueError("Exact reply matching needs a trusted author")
     if not agent:
         agent = run_gh(["api", "user"])["login"]
     if not isinstance(agent, str):
@@ -282,33 +279,39 @@ def collect_snapshot(repo: str, number: int | None, context: dict) -> dict:
     threads = fetch_threads(owner, repo_name, number)
     candidates, skipped = collect_candidates(
         inline, reviews, conversation, threads, agent, Authorizer(owner, repo_name),
-        plan_review=planning,
+        exact_replies=exact_replies,
     )
+    return {"comment_candidates": candidates, "skipped": skipped}
 
-    check_args = ["pr", "checks", str(number), "--repo", repo, "--json", "name,state,bucket,link"]
-    if planning:
-        # A docs-only PR can legitimately have no checks. Other lookup failures
-        # must not be treated as an empty check list in the publishing workflow.
-        checks = validate_checks(run_gh(
-            check_args, allow_failure_json=True, no_checks_branch=metadata["headRefName"],
-        ))
-    else:
-        checks = validate_checks(run_gh(check_args, allow_failure_json=True))
-    failing = filter_checks(checks) + label_checks(labels)
+
+def verify_head(repo, number, head):
     final_head = run_gh(["pr", "view", str(number), "--repo", repo, "--json", "headRefOid"])["headRefOid"]
     if final_head != head:
         raise RuntimeError("PR head changed during collection; retry")
-    return {
-        "head_ref_oid": head, "comment_candidates": candidates,
-        "ci_work": ci_decision(failing, head, context),
-        "failing_checks": failing, "skipped": skipped,
-    }
+
+
+def collect_snapshot(repo: str, number: int | None, context: dict, *, comments_only=False) -> dict:
+    metadata = pull_metadata(repo, number)
+    number = metadata["number"]
+    head = metadata["headRefOid"]
+    snapshot = {"head_ref_oid": head}
+    if not comments_only:
+        validate_labels(metadata["labels"])
+    snapshot.update(review_comments(repo, number, context.get("agent_login")))
+    if not comments_only:
+        check_args = ["pr", "checks", str(number), "--repo", repo, "--json", "name,state,bucket,link"]
+        checks = validate_checks(run_gh(check_args, allow_failure_json=True))
+        failing = filter_checks(checks) + label_checks(metadata["labels"])
+        snapshot.update(ci_work=ci_decision(failing, head, context), failing_checks=failing)
+    verify_head(repo, number, head)
+    return snapshot
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pr", type=int)
     parser.add_argument("--repo")
+    parser.add_argument("--comments-only", action="store_true", help="Collect review feedback without querying CI")
     parser.add_argument("--context-stdin", action="store_true", help="Read optional caller context as JSON from stdin")
     args = parser.parse_args()
     try:
@@ -322,7 +325,10 @@ def main() -> int:
             raise ValueError("Repository must be owner/repo")
         if args.pr is not None and args.pr < 1:
             raise ValueError("PR number must be positive")
-        snapshot = collect_snapshot(repo, args.pr, context)
+        if args.comments_only:
+            snapshot = collect_snapshot(repo, args.pr, context, comments_only=True)
+        else:
+            snapshot = collect_snapshot(repo, args.pr, context)
     except (
         RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired,
         check_authorized.OwnersLookupError, check_authorized.OrgMembershipLookupError,
