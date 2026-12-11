@@ -98,7 +98,11 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(skipped, {"replied": 2, "bot": 3, "unauthorized": 1})
 
         ordinary, _ = self.collect(inline, reviews, conversation, threads)
-        self.assertEqual([candidate["id"] for candidate in ordinary], [20])
+        self.assertEqual([candidate["id"] for candidate in ordinary], [11, 20])
+        # Without the historical unmarked reply, both modes keep every
+        # unrelated item, including the review body and conversation comment.
+        ordinary, _ = self.collect(inline, reviews, [conversation[0], conversation[2]], threads)
+        self.assertEqual([candidate["id"] for candidate in ordinary], [11, 20, 30, 40])
 
     def test_human_followup_in_answered_thread_remains_eligible(self):
         inline = [

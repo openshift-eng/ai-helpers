@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import review_document as review
+import collect_review_work as intake
 
 
 UPSTREAM = "example/project"
@@ -114,7 +115,7 @@ class DocumentReviewTests(unittest.TestCase):
             "planning": {"key": "SYN-42", "summary": "Planning summary", "description": "Public context"},
         })
         handoff = review.prepare(self.repo, self.request, initial, RESULT)
-        self.mock_comments.assert_called_with(UPSTREAM, 12, LOGIN, exact_replies=True)
+        self.mock_comments.assert_called_with(UPSTREAM, 12, LOGIN, exact_replies=True, include_approved=True)
         self.assertEqual(handoff["status"], "prepared")
         self.assertEqual(handoff["target"], initial["target"])
         self.repo_git(self.source, "apply", "--index", "-", data=handoff["patch"])
@@ -129,6 +130,23 @@ class DocumentReviewTests(unittest.TestCase):
         self.assertRegex(target["feedback_sha256"], r"^[a-f0-9]{64}$")
         self.assertIn("<!-- trt-plan-review: review_comment 18 -->", draft["body"])
         self.assertNotIn("untrusted worker draft", json.dumps(handoff))
+
+    def test_document_intake_includes_only_eligible_approval_feedback(self):
+        approval = {"id": 21, "state": "APPROVED", "body": "Clarify the timeline.",
+                    "user": {"login": "reviewer"}, "submitted_at": "2026-01-01T10:00:00Z"}
+        reviews = [approval, dict(approval, id=22, state="PENDING"),
+                   dict(approval, id=23, user={"login": "outsider"}), dict(approval, id=24)]
+        reply = {"id": 30, "user": {"login": LOGIN},
+                 "body": "Done.\n<!-- trt-plan-review: review 24 -->"}
+        self.mock_comments.side_effect = intake.review_comments
+        with patch.object(intake, "paginated_items", side_effect=[[], reviews, [reply]]), \
+             patch.object(intake, "fetch_threads", return_value={}), \
+             patch.object(intake, "Authorizer", return_value=lambda login: login == "reviewer"):
+            initial = review.review_input(self.repo, self.request)
+        self.assertEqual(initial["model_input"]["comments"], [{
+            "type": "review", "id": 21, "body": approval["body"],
+            "author": "reviewer", "created_at": approval["submitted_at"],
+        }])
 
     def test_parent_relationship_and_public_context_fail_closed(self):
         fields = self.request["issues"]["planning"]["fields"]

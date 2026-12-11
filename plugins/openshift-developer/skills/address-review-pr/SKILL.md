@@ -171,11 +171,11 @@ Before posting ANY reply, verify you haven't already responded:
 python3 ${CLAUDE_SKILL_DIR}/scripts/check_replied.py <owner> <repo> <pr_number> <comment_id> --type <type>
 ```
 
-The helper attempts to discover the authenticated `gh` login as the agent identity. Discovery is best effort: if unavailable, known bot accounts and reply body signatures still prevent duplicates. Pass an explicit configured identity with `--agent-login <login>` to recognize unsigned replies from other accounts; GitHub App `[bot]` suffixes and case are normalized.
+Pass the configured identity with `--agent-login <login>` when available. Otherwise the helper attempts to discover the authenticated `gh` login. A marked reply matches only its stated feedback target in the correct thread or PR conversation, from the exact login including its `[bot]` suffix when present. For historical unmarked replies, the helper still recognizes known bot accounts, reply signatures, and normalized login variants.
 
 Where `<type>` is one of: `issue_comment`, `review`, `review_thread`, or `review_comment`
 
-For a `review` body, duplicate detection is best effort: any later bot response in the PR conversation or an inline review thread counts as a reply. This may associate an unrelated later response with an older review, which is acceptable for avoiding stale review work.
+For an unmarked reply, the helper still uses timestamps. For example, a later unmarked bot reply in the PR conversation or an inline thread can count as answering an older review body.
 
 **Exit code 1**: Skip — already replied.
 **Exit code 2**: Check failed — do NOT post a reply.

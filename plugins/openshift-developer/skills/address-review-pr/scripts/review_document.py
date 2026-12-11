@@ -19,7 +19,8 @@ from urllib.parse import unquote, urlsplit
 
 SKILL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SKILL.parent / "has-review-work" / "scripts"))
-from collect_review_work import EXACT_REPLY_MARKER, check_authorized, review_comments, run_gh
+from collect_review_work import check_authorized, review_comments, run_gh
+from check_replied import EXACT_REPLY_MARKER
 
 FORMAT = "address-review-document-v1"
 KEY = r"[A-Z][A-Z0-9]*-[1-9][0-9]*"
@@ -195,7 +196,8 @@ def review_input(directory, request):
             "PR diff does not match the pinned document")
     original = git(directory, "cat-file", "blob", f"{head}:{path}")
     require(len(original) <= MAX_DOCUMENT, "Review document exceeds worker input limit")
-    snapshot = review_comments(target["repo"], target["number"], target["reply_author"], exact_replies=True)
+    snapshot = review_comments(target["repo"], target["number"], target["reply_author"],
+                               exact_replies=True, include_approved=True)
     verify_pull(target)
     return {
         "format": FORMAT, "target": target, "merge_base": merge_base,

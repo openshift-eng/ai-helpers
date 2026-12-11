@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from check_replied import (
+    EXACT_REPLY_MARKER,
     check_issue_comment,
     check_review,
     check_review_comment,
@@ -43,6 +44,14 @@ def thread_comment(identifier, time, login="reviewer", body="Please change this"
         "id": identifier, "author": {"login": login},
         "body": body, "createdAt": time,
     }
+
+
+def rest_comment(identifier, time, login="reviewer", body="Please change this", **fields):
+    return {"id": identifier, "user": {"login": login}, "body": body, "created_at": time, **fields}
+
+
+def marked_reply(kind, identifier):
+    return "Updated.\n\n---\n*AI-assisted response*\n" + EXACT_REPLY_MARKER.format(kind, identifier)
 
 
 class TestIsBotReply(unittest.TestCase):
@@ -128,8 +137,43 @@ class TestIssueCommentPagination(unittest.TestCase):
         self.assertFalse(result["safe_to_reply"])
         self.assertEqual(result["reason"], "bot_replied_after")
 
+    @patch("check_replied.run_gh")
+    def test_exact_reply_does_not_hide_another_conversation_comment(self, run_gh):
+        login = "review-agent[bot]"
+        run_gh.return_value = [[
+            rest_comment(10, "2026-10-19T12:00:00Z"),
+            rest_comment(11, "2026-10-19T12:00:01Z"),
+            rest_comment(12, "2026-10-19T12:01:00Z", login, marked_reply("issue_comment", 10)),
+        ]]
+        self.assertFalse(check_issue_comment("example", "repo", 1, "10", login)["safe_to_reply"])
+        self.assertTrue(check_issue_comment("example", "repo", 1, "11", login)["safe_to_reply"])
+
 
 class TestInlineReplyDeduplication(unittest.TestCase):
+    @patch("check_replied.run_gh")
+    def test_exact_inline_reply_requires_the_target_author_and_thread(self, run_gh):
+        time = "2026-10-19T12:00:00Z"
+        later = "2026-10-19T12:00:01Z"
+        login = "review-agent[bot]"
+        feedback = [
+            rest_comment(10, time),
+            rest_comment(11, time, in_reply_to_id=10),
+            rest_comment(20, time),
+        ]
+        replies = [
+            (rest_comment(12, later, login, marked_reply("review_comment", 10), in_reply_to_id=10), True),
+            (rest_comment(12, later, "review-agent", marked_reply("review_comment", 11), in_reply_to_id=10), True),
+            (rest_comment(21, later, login, marked_reply("review_comment", 11), in_reply_to_id=20), True),
+            (rest_comment(12, later, login, marked_reply("review", 11), in_reply_to_id=10), True),
+            (rest_comment(12, time, login, marked_reply("review_comment", 11), in_reply_to_id=10), False),
+        ]
+        for reply, safe in replies:
+            with self.subTest(reply=reply):
+                run_gh.return_value = [feedback, [reply]]
+                self.assertEqual(check_review_comment("example", "repo", 1, "11", login)["safe_to_reply"], safe)
+        run_gh.return_value = [feedback, [replies[0][0]]]
+        self.assertFalse(check_review_comment("example", "repo", 1, "10", login)["safe_to_reply"])
+
     @patch("check_replied.run_gh")
     def test_reply_to_root_handles_child_target(self, run_gh):
         run_gh.return_value = [
@@ -181,6 +225,19 @@ class TestInlineReplyDeduplication(unittest.TestCase):
 
 
 class TestReviewThreadDeduplication(unittest.TestCase):
+    @patch("check_replied.run_gh")
+    def test_marked_reply_matches_the_latest_feedback_in_the_thread(self, run_gh):
+        login = "review-agent[bot]"
+        feedback = [
+            dict(thread_comment("C1", "2026-10-20T12:00:00Z"), databaseId=10),
+            dict(thread_comment("C2", "2026-10-20T13:00:00Z"), databaseId=11),
+        ]
+        for identifier, safe in ((10, True), (11, False)):
+            with self.subTest(identifier=identifier):
+                reply = thread_comment("C3", "2026-10-20T14:00:00Z", login, marked_reply("review_comment", identifier))
+                run_gh.return_value = review_thread_payload([*feedback, reply])
+                self.assertEqual(check_review_thread("example", "repo", 1, "PRRT_1", login)["safe_to_reply"], safe)
+
     @patch("check_replied.run_gh")
     def test_human_followup_after_bot_reply_is_safe(self, run_gh):
         run_gh.return_value = review_thread_payload([
@@ -245,6 +302,18 @@ class TestReviewThreadDeduplication(unittest.TestCase):
 
 
 class TestReviewReplyDeduplication(unittest.TestCase):
+    @patch("check_replied.run_gh")
+    def test_marked_inline_reply_never_suppresses_a_review_body(self, run_gh):
+        submitted = "2026-10-19T12:00:00Z"
+        login = "review-agent[bot]"
+        review = {"id": 200, "submitted_at": submitted}
+        inline = rest_comment(300, "2026-10-19T12:01:00Z", login, marked_reply("review_comment", 200),
+                              in_reply_to_id=100)
+        conversation = rest_comment(301, submitted, login, marked_reply("review", 200))
+        run_gh.side_effect = [review, [[]], [[inline]], review, [[conversation]], [[inline]]]
+        self.assertTrue(check_review("example", "repo", 1, "200", login)["safe_to_reply"])
+        self.assertFalse(check_review("example", "repo", 1, "200", login)["safe_to_reply"])
+
     @patch("check_replied.run_gh")
     def test_later_inline_reply_deduplicates_review(self, run_gh):
         run_gh.side_effect = [

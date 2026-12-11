@@ -23,13 +23,12 @@ from is_slash_command_only import is_slash_command_only
 # Reuse the worker's authorization policy and historical reply signatures.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "address-review-pr" / "scripts"))
 import check_authorized
-from check_replied import is_bot_reply, normalized_login, paginated_items
+from check_replied import (
+    is_bot_reply, is_exact_reply_author, marked_reply_targets, normalized_login, paginated_items,
+)
 
 GH_TIMEOUT = 30
 MAX_COMMENT_BODY_LENGTH = 5000
-# Keep the existing marker spelling so an exact reply can be recognized on retry.
-EXACT_REPLY_MARKER = "<!-- trt-plan-review: {} {} -->"
-EXACT_REPLY_PATTERN = re.compile(r"<!-- trt-plan-review: (issue_comment|review|review_comment) ([1-9][0-9]*) -->")
 THREAD_QUERY = """
 query($owner:String!,$repo:String!,$number:Int!,$endCursor:String) {
   repository(owner:$owner, name:$repo) {
@@ -111,31 +110,30 @@ def exact_reply_targets(inline, conversation, agent_login):
     for replies, inline_reply in ((inline, True), (conversation, False)):
         for reply in replies:
             login = (reply.get("user") or {}).get("login", "")
-            if not login or login.lower() != agent_login.lower():
+            if not is_exact_reply_author(login, agent_login):
                 continue
             root = reply.get("in_reply_to_id") if inline_reply else None
             if inline_reply and (type(root) is not int or root < 1):
                 continue
-            for line in reversed((reply.get("body") or "").rstrip().splitlines()):
-                marker = EXACT_REPLY_PATTERN.fullmatch(line)
-                if not marker:
-                    break
-                kind, target = marker.groups()
+            for kind, target in marked_reply_targets(reply.get("body") or ""):
                 if inline_reply == (kind == "review_comment"):
-                    answered.add((kind, int(target), root))
+                    answered.add((kind, target, root))
     return answered
 
 
 def ordinary_reply_times(inline, conversation, bot_reply):
+    def unmarked_bot_reply(comment):
+        return bot_reply(comment) and not marked_reply_targets(comment.get("body") or "")
+
     latest_inline_reply: dict[int, str] = {}
     for comment in inline:
-        if bot_reply(comment):
+        if unmarked_bot_reply(comment):
             root = comment.get("in_reply_to_id") or comment["id"]
             latest_inline_reply[root] = max(
                 latest_inline_reply.get(root, ""), comment["created_at"],
             )
     latest_conversation_reply = max(
-        (c["created_at"] for c in conversation if bot_reply(c)), default="",
+        (c["created_at"] for c in conversation if unmarked_bot_reply(c)), default="",
     )
     latest_bot_reply = max(latest_conversation_reply, max(latest_inline_reply.values(), default=""))
     return latest_inline_reply, latest_bot_reply, latest_conversation_reply
@@ -150,14 +148,13 @@ def collect_candidates(
     def bot_reply(comment: dict) -> bool:
         login = (comment.get("user") or {}).get("login", "")
         if exact_replies:
-            return bool(login and login.lower() == agent_login.lower()) or is_bot_reply(login, "")
+            return is_exact_reply_author(login, agent_login) or is_bot_reply(login, "")
         return is_bot_reply(login, comment.get("body", ""), agent_login)
 
+    answered = exact_reply_targets(inline, conversation, agent_login)
     if exact_replies:
-        answered = exact_reply_targets(inline, conversation, agent_login)
         latest_inline_reply, latest_bot_reply, latest_conversation_reply = {}, "", ""
     else:
-        answered = set()
         latest_inline_reply, latest_bot_reply, latest_conversation_reply = ordinary_reply_times(
             inline, conversation, bot_reply,
         )
@@ -206,10 +203,7 @@ def collect_candidates(
                 replied_at = latest_conversation_reply
                 created_at = comment["created_at"]
 
-            if exact_replies:
-                already_replied = (kind, comment["id"], root) in answered
-            else:
-                already_replied = replied_at and replied_at > created_at
+            already_replied = (kind, comment["id"], root) in answered or (replied_at and replied_at > created_at)
             if already_replied:
                 skipped["replied"] += 1
                 continue
