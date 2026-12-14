@@ -289,7 +289,11 @@ class HeadlessOAuthDashboardTest(unittest.TestCase):
                 self._send(404, {})
 
             def do_GET(self):
-                if self.headers.get("Authorization") != "Bearer tok-ok":
+                auth = self.headers.get("Authorization", "")
+                expected_basic = "Basic " + json.loads(
+                    json.dumps(__import__("base64").b64encode(b"bot@example.com:scoped-tok").decode("ascii"))
+                )
+                if auth not in ("Bearer tok-ok", expected_basic):
                     self._send(401, {})
                     return
                 parsed = urllib.parse.urlparse(self.path)
@@ -310,16 +314,19 @@ class HeadlessOAuthDashboardTest(unittest.TestCase):
                     page_tok = qs.get("nextPageToken", [""])[0]
                     if jql == "filter = 23465":
                         if not page_tok:
+                            # Exercise empty mid-stream page handling before final page
                             self._send(200, {
-                                "issues": [{"key": "OCPBUGS-70001"}],
+                                "issues": [],
                                 "nextPageToken": "page2",
                                 "isLast": False,
                             })
-                        else:
+                        elif page_tok == "page2":
                             self._send(200, {
-                                "issues": [{"key": "OCPBUGS-70002"}],
+                                "issues": [{"key": "OCPBUGS-70001"}, {"key": "OCPBUGS-70002"}],
                                 "isLast": True,
                             })
+                        else:
+                            self._send(400, {})
                     elif "project = OSDOCS" in jql:
                         self._send(200, {"issues": [{"key": "OSDOCS-901"}], "isLast": True})
                     else:
@@ -441,6 +448,20 @@ class HeadlessOAuthDashboardTest(unittest.TestCase):
             cwd=self.root, env=bad_env, text=True, capture_output=True, timeout=30)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("JIRA_CLIENT_SECRET", res.stderr)
+
+    def test_scoped_api_token_uses_atlassian_gateway_when_cloud_id_set(self):
+        helper = PLUGIN / "scripts/pr-dashboard/jira_helper.py"
+        scoped_env = {k: v for k, v in self.env.items()
+                      if k not in ("JIRA_CLIENT_ID", "JIRA_CLIENT_SECRET")}
+        scoped_env.update(
+            JIRA_USERNAME="bot@example.com",
+            JIRA_API_TOKEN="scoped-tok",
+            JIRA_CLOUD_ID=self.CLOUD_ID,
+        )
+        res = subprocess.run(
+            [sys.executable, str(helper), "preflight"],
+            cwd=self.root, env=scoped_env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr)
 
 
 if __name__ == "__main__":

@@ -181,7 +181,21 @@ class JiraClient:
         ]
         if missing:
             raise JiraHelperError(f"Jira API-token auth missing: {', '.join(missing)}")
-        site_url = (env.get("JIRA_URL") or env.get("JIRA_BASE_URL") or DEFAULT_SITE_URL).strip()
+        explicit_url = (env.get("JIRA_URL") or env.get("JIRA_BASE_URL") or "").strip()
+        raw_cloud_id = env.get("JIRA_CLOUD_ID", "").strip()
+        if explicit_url:
+            site_url = explicit_url
+        elif raw_cloud_id:
+            # Scoped Atlassian API tokens authenticate with Basic auth against the
+            # api.atlassian.com gateway rather than the tenant site URL.
+            try:
+                cloud_id = str(uuid.UUID(raw_cloud_id))
+            except ValueError:
+                raise JiraHelperError("JIRA_CLOUD_ID must be a valid UUID") from None
+            gateway = env.get("NID_JIRA_OAUTH_GATEWAY_URL", DEFAULT_OAUTH_GATEWAY_URL).rstrip("/")
+            site_url = f"{gateway}/{cloud_id}"
+        else:
+            site_url = DEFAULT_SITE_URL
         basic = base64.b64encode(f"{username}:{token}".encode("utf-8")).decode("ascii")
         return cls(site_url, lambda: f"Basic {basic}")
 
@@ -211,6 +225,9 @@ class JiraClient:
     def search_keys(self, jql, limit=500):
         keys = []
         next_token = None
+        seen_tokens = set()
+        empty_pages = 0
+        max_empty_pages = 20
         while len(keys) < limit:
             page_size = min(100, limit - len(keys))
             params = {
@@ -222,13 +239,20 @@ class JiraClient:
                 params["nextPageToken"] = next_token
             data = self.get_json("/rest/api/3/search/jql?" + urllib.parse.urlencode(params))
             issues = data.get("issues") or []
-            for issue in issues:
-                key = issue.get("key")
-                if key:
-                    keys.append(key)
+            if issues:
+                empty_pages = 0
+                for issue in issues:
+                    key = issue.get("key")
+                    if key:
+                        keys.append(key)
+            else:
+                empty_pages += 1
             next_token = data.get("nextPageToken")
-            if not next_token or data.get("isLast", False) or not issues:
+            if not next_token or data.get("isLast", False):
                 break
+            if next_token in seen_tokens or empty_pages >= max_empty_pages:
+                raise JiraHelperError("Jira search pagination stalled without reaching last page")
+            seen_tokens.add(next_token)
         return keys[:limit]
 
 
