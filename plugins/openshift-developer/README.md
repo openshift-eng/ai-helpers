@@ -100,6 +100,39 @@ Install the bundle:
 claude plugin install openshift-developer@ai-helpers
 ```
 
+For Codex, install the marketplace plugin and its solve-workflow dependencies:
+
+```sh
+codex plugin add openshift-developer@ai-helpers
+codex plugin add jira@ai-helpers
+codex plugin add ci@ai-helpers
+codex plugin add golang@ai-helpers
+codex plugin add git@ai-helpers
+codex plugin add code-review@ai-helpers
+```
+
+Then run the workflow from the target product repository:
+
+```text
+/openshift-developer:jira-solve OCPBUGS-12345
+```
+
+For a local feature branch before it is merged, point the marketplace lookup at the checkout
+for that invocation:
+
+```sh
+codex -c 'marketplaces.ai-helpers.source_type="local"' \
+  -c 'marketplaces.ai-helpers.source="/path/to/ai-helpers"' \
+  plugin add openshift-developer@ai-helpers
+```
+
+Codex must also have Jira MCP access. The workflow remains read-only during triage; Jira writes
+and implementation actions follow the normal approval and repository-workflow rules.
+
+If Codex stops because a required dependency is missing, it should report the missing plugin and
+the blocked workflow step. After approval, install the named dependency with `codex plugin add`
+and retry; do not silently continue with a reduced solve chain.
+
 ## Note for non-Claude Code editors
 
 This bundle can also be installed via APM with `--target`:
