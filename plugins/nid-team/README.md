@@ -4,8 +4,8 @@ Development and workflow tools for the Network Ingress & DNS team.
 
 ## Prerequisites
 
-- GitHub CLI (`gh`) authenticated with `read:project` and `project` scopes
-- `acli` CLI for Jira access
+- GitHub CLI (`gh`) authenticated interactively with `read:project` and `project` scopes, or via `GH_TOKEN` / `GITHUB_TOKEN` (including GitHub App installation tokens with organization Projects read/write access)
+- Jira read access via `acli` locally, or headless credentials (`JIRA_CLIENT_ID` + `JIRA_CLIENT_SECRET` for an Atlassian OAuth 2.0 service account, or `JIRA_USERNAME` + `JIRA_API_TOKEN` — set `JIRA_CLOUD_ID` or `JIRA_URL` as well when using a scoped API token)
 
 ## Installation
 
