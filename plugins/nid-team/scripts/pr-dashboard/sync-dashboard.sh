@@ -1,6 +1,16 @@
 #!/bin/bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+JIRA_HELPER="$SCRIPT_DIR/jira_helper.py"
+JIRA_TOKEN_CACHE_FILE=""
+cleanup_jira_cache() {
+    if [ -n "$JIRA_TOKEN_CACHE_FILE" ]; then
+        rm -f "$JIRA_TOKEN_CACHE_FILE"
+    fi
+}
+trap cleanup_jira_cache EXIT
+
 # --- Preflight checks ---
 echo "Running preflight checks..."
 
@@ -9,12 +19,21 @@ if ! command -v gh &>/dev/null; then
     exit 1
 fi
 
-if ! gh auth status &>/dev/null; then
-    echo "ERROR: gh is not authenticated. Run: gh auth login" >&2
-    exit 1
+# GitHub App installation tokens (GH_TOKEN/GITHUB_TOKEN=ghs_...) cannot call
+# GET /user, which causes `gh auth status` to fail even when the token is valid.
+# When no token env var is set, verify interactive login via `gh auth status`;
+# otherwise validate token auth directly via `/rate_limit` below.
+if [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
+    if ! gh auth status &>/dev/null; then
+        echo "ERROR: gh is not authenticated. Run: gh auth login (or set GH_TOKEN)" >&2
+        exit 1
+    fi
 fi
 
-RATE_JSON=$(gh api /rate_limit 2>/dev/null || echo '{}')
+if ! RATE_JSON=$(gh api /rate_limit 2>/dev/null); then
+    echo "ERROR: gh API authentication failed. Check GH_TOKEN/GITHUB_TOKEN or run: gh auth login" >&2
+    exit 1
+fi
 GRAPHQL_REMAINING=$(echo "$RATE_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin).get('resources',{}).get('graphql',{}).get('remaining',0))" 2>/dev/null || echo "0")
 if [ "$GRAPHQL_REMAINING" -lt 300 ]; then
     RESET_TIME=$(echo "$RATE_JSON" | python3 -c "
@@ -28,21 +47,60 @@ print(dt.strftime('%H:%M:%S'))
 fi
 echo "  GraphQL rate limit: $GRAPHQL_REMAINING remaining"
 
-if ! command -v acli &>/dev/null; then
-    echo "ERROR: acli not found. Sustaining PR detection will not work." >&2
-    exit 1
+JIRA_MODE="acli"
+if python3 "$JIRA_HELPER" enabled; then
+    JIRA_MODE="rest"
+    JIRA_TOKEN_CACHE_FILE=$(mktemp)
+    chmod 600 "$JIRA_TOKEN_CACHE_FILE"
+    export JIRA_TOKEN_CACHE_FILE
+    if ! python3 "$JIRA_HELPER" preflight; then
+        echo "ERROR: Headless Jira authentication or OCPBUGS access check failed." >&2
+        exit 1
+    fi
+    echo "  Jira auth: headless REST API"
+else
+    if ! command -v acli &>/dev/null; then
+        echo "ERROR: Neither Jira credentials (JIRA_CLIENT_ID/JIRA_CLIENT_SECRET or JIRA_API_TOKEN) nor acli CLI found." >&2
+        exit 1
+    fi
+    if ! acli jira workitem view OCPBUGS-86709 --fields labels --json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); assert d.get('key')" &>/dev/null; then
+        echo "ERROR: acli jira access failed. Make sure you have access to OCPBUGS project." >&2
+        exit 1
+    fi
+    echo "  Jira auth: acli"
 fi
 
-if ! acli jira workitem view OCPBUGS-86709 --fields labels --json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); assert d.get('key')" &>/dev/null; then
-    echo "ERROR: acli jira access failed. Make sure you have access to OCPBUGS project." >&2
-    exit 1
-fi
+jira_view_json() {
+    local key="$1" fields="$2"
+    if [ "$JIRA_MODE" = "rest" ]; then
+        python3 "$JIRA_HELPER" view "$key" --fields "$fields" 2>/dev/null || echo "{}"
+    else
+        acli jira workitem view "$key" --fields "$fields" --json 2>/dev/null || echo "{}"
+    fi
+}
+
+jira_search_filter_keys() {
+    local filter_id="$1" limit="$2"
+    if [ "$JIRA_MODE" = "rest" ]; then
+        python3 "$JIRA_HELPER" search-keys --jql "filter = $filter_id" --limit "$limit" 2>/dev/null || true
+    else
+        acli jira workitem search --filter "$filter_id" --fields "key" --csv --limit "$limit" 2>/dev/null | tail -n +2 | cut -d',' -f1 || true
+    fi
+}
+
+jira_search_jql_keys() {
+    local jql="$1" limit="$2"
+    if [ "$JIRA_MODE" = "rest" ]; then
+        python3 "$JIRA_HELPER" search-keys --jql "$jql" --limit "$limit" 2>/dev/null || true
+    else
+        acli jira workitem search --jql "$jql" --fields "key" --csv --limit "$limit" 2>/dev/null | tail -n +2 | cut -d',' -f1 || true
+    fi
+}
 
 echo "Preflight checks passed."
 echo ""
 
 # Load shared configuration (team members, project IDs, repo maps)
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/config.sh"
 
 echo "=== NI&D Dashboard Sync ==="
@@ -233,7 +291,7 @@ echo ""
 echo "--- Operation C2: Add shared repo PRs for team bugs ---"
 
 BUG_KEYS_FILE=$(mktemp)
-acli jira workitem search --filter 23465 --fields "key" --csv --limit 500 2>/dev/null | tail -n +2 | cut -d',' -f1 | grep "OCPBUGS" > "$BUG_KEYS_FILE" 2>/dev/null || true
+jira_search_filter_keys 23465 500 | grep "OCPBUGS" > "$BUG_KEYS_FILE" 2>/dev/null || true
 BUG_COUNT=$(wc -l < "$BUG_KEYS_FILE" | tr -d ' ')
 echo "  Found $BUG_COUNT bugs in filter 23465"
 
@@ -280,11 +338,11 @@ echo "--- Operation F: Add docs PRs from Jira issues ---"
 DOCS_ADDED=0
 
 # Search OSDOCS with "Network Edge" component
-OSDOCS_KEYS=$(acli jira workitem search --jql 'project = OSDOCS AND component = "Network Edge" AND status NOT IN (Closed, "Release Pending")' --fields "key" --csv --limit 100 2>/dev/null | tail -n +2 | cut -d',' -f1)
+OSDOCS_KEYS=$(jira_search_jql_keys 'project = OSDOCS AND component = "Network Edge" AND status NOT IN (Closed, "Release Pending")' 100)
 OSDOCS_COUNT=$(echo "$OSDOCS_KEYS" | grep -c "OSDOCS" || true)
 
 # Search OCPBUGS with "Documentation / Network Edge" component
-OCPBUGS_DOCS_KEYS=$(acli jira workitem search --jql 'project = OCPBUGS AND component = "Documentation / Network Edge" AND status NOT IN (Closed, "Release Pending")' --fields "key" --csv --limit 100 2>/dev/null | tail -n +2 | cut -d',' -f1)
+OCPBUGS_DOCS_KEYS=$(jira_search_jql_keys 'project = OCPBUGS AND component = "Documentation / Network Edge" AND status NOT IN (Closed, "Release Pending")' 100)
 OCPBUGS_DOCS_COUNT=$(echo "$OCPBUGS_DOCS_KEYS" | grep -c "OCPBUGS" || true)
 
 ALL_DOCS_KEYS="$OSDOCS_KEYS $OCPBUGS_DOCS_KEYS"
@@ -509,7 +567,7 @@ while IFS='|' read -r item_id repo number pr_author title; do
     if [ -z "$type_id" ]; then
         ocpbugs_id=$(echo "$title" | grep -oE 'OCPBUGS-[0-9]+' | head -1 || true)
         if [ -n "$ocpbugs_id" ]; then
-            has_sustaining=$(acli jira workitem view "$ocpbugs_id" --fields labels --json 2>/dev/null \
+            has_sustaining=$(jira_view_json "$ocpbugs_id" "labels" \
                 | python3 -c "import json,sys; d=json.load(sys.stdin); print('yes' if 'ocp-sustaining' in d.get('fields',{}).get('labels',[]) else 'no')" 2>/dev/null || echo "no")
             if [ "$has_sustaining" = "yes" ]; then
                 type_id="$AUTHOR_TYPE_SUSTAINING"
@@ -582,17 +640,17 @@ while IFS='|' read -r item_id repo number title labels; do
     jira_key=$(echo "$title" | grep -oE '(OCPBUGS|NE)-[0-9]+' | head -1 || true)
 
     if [ -n "$jira_key" ]; then
-        # Fetch Jira issue details
-        jira_json=$(acli jira workitem view "$jira_key" --fields priority,issuetype,labels,parent --json 2>/dev/null || echo "{}")
+        # Fetch Jira issue details (including Release Blocker customfield_10847)
+        jira_json=$(jira_view_json "$jira_key" "priority,issuetype,labels,parent,customfield_10847")
 
-        jira_priority=$(echo "$jira_json" | python3 -c "import json,sys; print(json.load(sys.stdin).get('fields',{}).get('priority',{}).get('name',''))" 2>/dev/null || echo "")
-        jira_type=$(echo "$jira_json" | python3 -c "import json,sys; print(json.load(sys.stdin).get('fields',{}).get('issuetype',{}).get('name',''))" 2>/dev/null || echo "")
-        jira_labels=$(echo "$jira_json" | python3 -c "import json,sys; print(','.join(json.load(sys.stdin).get('fields',{}).get('labels',[])))" 2>/dev/null || echo "")
-        parent_key=$(echo "$jira_json" | python3 -c "import json,sys; p=json.load(sys.stdin).get('fields',{}).get('parent',{}); print(p.get('key','') if p else '')" 2>/dev/null || echo "")
+        jira_priority=$(echo "$jira_json" | python3 -c "import json,sys; print((json.load(sys.stdin).get('fields',{}).get('priority') or {}).get('name',''))" 2>/dev/null || echo "")
+        jira_type=$(echo "$jira_json" | python3 -c "import json,sys; print((json.load(sys.stdin).get('fields',{}).get('issuetype') or {}).get('name',''))" 2>/dev/null || echo "")
+        jira_labels=$(echo "$jira_json" | python3 -c "import json,sys; print(','.join(json.load(sys.stdin).get('fields',{}).get('labels') or []))" 2>/dev/null || echo "")
+        parent_key=$(echo "$jira_json" | python3 -c "import json,sys; p=json.load(sys.stdin).get('fields',{}).get('parent'); print(p.get('key','') if p else '')" 2>/dev/null || echo "")
 
         # Check Release Blocker field (customfield_10847) — Approved = Urgent
-        release_blocker=$(acli jira workitem view "$jira_key" --fields customfield_10847 --json 2>/dev/null \
-            | python3 -c "import json,sys; d=json.load(sys.stdin); f=d.get('fields',{}).get('customfield_10847'); print(f.get('value','') if f else '')" 2>/dev/null || echo "")
+        release_blocker=$(echo "$jira_json" \
+            | python3 -c "import json,sys; d=json.load(sys.stdin); f=d.get('fields',{}).get('customfield_10847'); print(f.get('value','') if isinstance(f, dict) else '')" 2>/dev/null || echo "")
         if [ "$release_blocker" = "Approved" ]; then
             priority_id="$JIRA_PRIORITY_URGENT"
             priority_name="Urgent"
@@ -628,10 +686,10 @@ while IFS='|' read -r item_id repo number title labels; do
                 if [ -z "$parent_key" ]; then
                     break
                 fi
-                parent_json=$(acli jira workitem view "$parent_key" --fields priority,issuetype,labels,parent --json 2>/dev/null || echo "{}")
-                parent_type=$(echo "$parent_json" | python3 -c "import json,sys; print(json.load(sys.stdin).get('fields',{}).get('issuetype',{}).get('name',''))" 2>/dev/null || echo "")
-                parent_priority=$(echo "$parent_json" | python3 -c "import json,sys; print(json.load(sys.stdin).get('fields',{}).get('priority',{}).get('name',''))" 2>/dev/null || echo "")
-                parent_labels=$(echo "$parent_json" | python3 -c "import json,sys; print(','.join(json.load(sys.stdin).get('fields',{}).get('labels',[])))" 2>/dev/null || echo "")
+                parent_json=$(jira_view_json "$parent_key" "priority,issuetype,labels,parent")
+                parent_type=$(echo "$parent_json" | python3 -c "import json,sys; print((json.load(sys.stdin).get('fields',{}).get('issuetype') or {}).get('name',''))" 2>/dev/null || echo "")
+                parent_priority=$(echo "$parent_json" | python3 -c "import json,sys; print((json.load(sys.stdin).get('fields',{}).get('priority') or {}).get('name',''))" 2>/dev/null || echo "")
+                parent_labels=$(echo "$parent_json" | python3 -c "import json,sys; print(','.join(json.load(sys.stdin).get('fields',{}).get('labels') or []))" 2>/dev/null || echo "")
 
                 # Check for blocker at any level — High for features (not Urgent,
                 # which is reserved for production bugs/outages)
@@ -651,7 +709,7 @@ while IFS='|' read -r item_id repo number title labels; do
 
                 # Move up
                 current_key="$parent_key"
-                parent_key=$(echo "$parent_json" | python3 -c "import json,sys; p=json.load(sys.stdin).get('fields',{}).get('parent',{}); print(p.get('key','') if p else '')" 2>/dev/null || echo "")
+                parent_key=$(echo "$parent_json" | python3 -c "import json,sys; p=json.load(sys.stdin).get('fields',{}).get('parent'); print(p.get('key','') if p else '')" 2>/dev/null || echo "")
             done
 
             # Map feature priority — Critical features are High (not Urgent,

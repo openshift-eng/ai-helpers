@@ -19,8 +19,8 @@ Syncs the NI&D PR Review GitHub Project board (https://github.com/orgs/openshift
 
 ## Prerequisites
 
-- GitHub CLI (`gh`) authenticated with `read:project` and `project` scopes
-- `acli` (Jira CLI) installed and authenticated with access to OCPBUGS project
+- GitHub CLI (`gh`) authenticated interactively (`read:project` and `project` scopes) or via `GH_TOKEN` / `GITHUB_TOKEN` (PAT or GitHub App installation token with organization Projects read/write access)
+- Jira access to `OCPBUGS`, `NE`, and `OSDOCS`: either `acli` installed and authenticated locally, or headless credentials set via `JIRA_CLIENT_ID` + `JIRA_CLIENT_SECRET` (+ optional `JIRA_CLOUD_ID`) for an OAuth 2.0 service account, or `JIRA_USERNAME` + `JIRA_API_TOKEN`
 - Access to the openshift org
 
 ## Implementation
