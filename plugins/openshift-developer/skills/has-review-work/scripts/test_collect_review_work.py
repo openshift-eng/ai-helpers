@@ -98,28 +98,39 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(skipped["review_state"], 2)
         authorize.assert_called_once_with("stranger")
 
-    def test_body_size_limit_matches_worker_for_all_comment_types(self):
+    def test_body_size_limit_applies_only_to_bots_for_all_comment_types(self):
         inline = [
-            comment(1, "i" * 5001, line=10),
+            comment(1, "i" * 5001, login="coderabbitai[bot]", line=10),
             comment(2, "i" * 5000, login="coderabbitai[bot]", line=11),
+            comment(7, "h" * 20000, line=12),
         ]
         reviews = [
-            dict(comment(3, "r" * 5001), submitted_at="2026-10-02T13:00:00Z", state="COMMENTED"),
+            dict(
+                comment(3, "r" * 5001, login="redhat-chai-bot"),
+                submitted_at="2026-10-02T13:00:00Z", state="COMMENTED",
+            ),
             dict(
                 comment(4, "r" * 5000, login="coderabbitai[bot]"),
                 submitted_at="2026-10-02T13:00:00Z", state="COMMENTED",
             ),
+            dict(comment(8, "h" * 7057), submitted_at="2026-10-02T13:00:00Z", state="CHANGES_REQUESTED"),
         ]
-        conversation = [comment(5, "c" * 5001), comment(6, "Please update the test")]
+        conversation = [
+            comment(5, "c" * 5001, login="some-app[bot]"),
+            comment(6, "Please update the test"),
+            comment(9, "h" * 7057),
+        ]
 
         candidates, skipped = self.collect(
             inline, reviews, conversation,
-            threads={1: thread(1), 2: thread(2)},
+            threads={1: thread(1), 2: thread(2), 7: thread(7)},
             authorize=lambda _login: True,
         )
 
-        self.assertEqual([candidate["id"] for candidate in candidates], [2, 4, 6])
-        self.assertEqual([len(candidate["body"]) for candidate in candidates], [5000, 5000, 22])
+        self.assertEqual([candidate["id"] for candidate in candidates], [2, 7, 4, 8, 6, 9])
+        self.assertEqual(
+            [len(candidate["body"]) for candidate in candidates], [5000, 20000, 5000, 7057, 22, 7057],
+        )
         self.assertEqual(skipped["oversized"], 3)
 
     def test_only_truly_orphaned_inline_comment_is_filtered(self):
