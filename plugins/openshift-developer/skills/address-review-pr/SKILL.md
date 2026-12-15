@@ -12,7 +12,7 @@ openshift-developer:address-review-pr
 ```
 
 ## Description
-Automates addressing PR review comments by fetching all comments from a pull request, categorizing them by priority (blocking, change requests, questions, suggestions), and systematically addressing each one. Intelligently filters out outdated comments, bot-generated content, and oversized responses to optimize context usage. Handles code changes, posts replies to reviewers, and maintains a clean git history by amending relevant commits rather than creating unnecessary new ones.
+Automates addressing PR review comments by fetching all comments from a pull request, categorizing them by priority (blocking, change requests, questions, suggestions), and systematically addressing each one. Intelligently filters out outdated comments, bot-generated content, and oversized bot summaries to optimize context usage (human comments are never dropped for length). Handles code changes, posts replies to reviewers, and maintains a clean git history by amending relevant commits rather than creating unnecessary new ones.
 
 Does not handle CI failures — use `address-ci-failures` for that.
 
@@ -87,7 +87,7 @@ Cache results per author — do not re-check the same login twice.
    b. **Apply filtering logic** (DO NOT fetch full body yet):
    - Filter out: authors NOT in the authorized set from Step 0.5 (silently skip)
    - Filter out: `line == null AND original_line == null` (truly orphaned review comments). **Keep** comments where `line == null` but `original_line != null` — these are valid comments on a stale diff hunk that still need attention.
-   - Filter out: `length > 5000`
+   - Filter out: `length > 5000` **only for bot authors** (logins ending in `[bot]`, or in `APPROVED_BOTS` such as `coderabbitai`). These are usually generated walkthroughs and summaries. **Never** filter a human comment by length: long human comments are often multi-finding reviews, and every finding in them needs to be addressed.
    - Filter out: CI/automation bots `author in ["openshift-ci-robot", "openshift-ci"]` (keep coderabbitai for code review insights)
    - Keep track of filtered items and stats for reporting
 

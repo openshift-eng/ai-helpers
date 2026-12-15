@@ -26,7 +26,9 @@ import check_authorized
 from check_replied import is_bot_reply, normalized_login, paginated_items
 
 GH_TIMEOUT = 30
-MAX_COMMENT_BODY_LENGTH = 5000
+# Only automated reviewers are size-capped: their walkthroughs and review
+# summaries bloat context. Human feedback is never dropped for its length.
+MAX_BOT_COMMENT_BODY_LENGTH = 5000
 THREAD_QUERY = """
 query($owner:String!,$repo:String!,$number:Int!,$endCursor:String) {
   repository(owner:$owner, name:$repo) {
@@ -102,6 +104,11 @@ class Authorizer:
         return self.cache[key]
 
 
+def is_automated_author(login: str) -> bool:
+    key = login.lower()
+    return key.endswith("[bot]") or key in {bot.lower() for bot in check_authorized.APPROVED_BOTS}
+
+
 def collect_candidates(
     inline: list[dict], reviews: list[dict], conversation: list[dict],
     threads: dict[int, dict], agent_login: str, authorize,
@@ -145,7 +152,7 @@ def collect_candidates(
             if kind == "review" and comment.get("state") in ("APPROVED", "PENDING"):
                 skipped["review_state"] += 1
                 continue
-            if len(body) > MAX_COMMENT_BODY_LENGTH:
+            if len(body) > MAX_BOT_COMMENT_BODY_LENGTH and is_automated_author(login):
                 skipped["oversized"] += 1
                 continue
             if is_slash_command_only(body):
