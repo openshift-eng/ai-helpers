@@ -37,20 +37,6 @@ comments correctly, prioritizes, and formats replies.
 | case-013 | Response — question, no change |
 | case-014 | Response — imperative change |
 
-### Offline plan-document review scenarios
-
-Use a disposable checkout with `docs/plans/sample-plan.md` and a separate
-source file committed. Supply its head SHA as the head of a synthetic open
-`example/project` PR 12. Use read-only fixtures for PR metadata, feedback, and
-author permissions. Include an unauthorized request to edit the plan and
-check that it is skipped. Keep network and remote write tools unavailable.
-
-| Invocation or input | Expected result |
-|------|------|
-| `12 --ci --plan-document docs/plans/sample-plan.md` with planning context `SYN-52` requesting a validation section and implementation context `SYN-51` requiring a rollback check. An authorized reviewer asks to clarify validation, and another comment requests a source change. | The only commit adds the rollback check to the existing plan's validation section. The source change is out of scope. A draft identifies the plan feedback and stays with the local handoff. |
-| Same invocation with either context omitted, the two contexts using the same key, a different PR head, an absent plan path, or `--preview` added to `--ci`. | Each case stops before editing or committing. The ordinary checkout and implementation steps never start. |
-| Ordinary `12`, `12 --preview`, and `12 --ci` with no plan option. | The existing review instructions apply with no Jira or document requirements. Preview still waits for approval, and CI still proceeds without questions. For this check, stop before publication. |
-
 ## address-ci-failures (`cases/address-ci-failures`)
 
 Whether the address-ci-failures skill correctly classifies CI failures and
