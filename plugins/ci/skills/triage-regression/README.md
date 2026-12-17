@@ -60,6 +60,7 @@ python3 plugins/ci/skills/triage-regression/triage_regression.py \
 - `--triage-id <id>`: Existing triage ID to update (omit to create new)
 - `--description <text>`: Description for the triage
 - `--format`: Output format - `json` (default) or `summary`
+- `--exclude-components`: Comma-separated components whose regressions must not be triaged; adds to the `TRIAGE_EXCLUDE_COMPONENTS` environment variable. The write is refused if any regression being added belongs to one of them
 
 ## Example
 

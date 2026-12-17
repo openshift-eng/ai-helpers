@@ -3,7 +3,7 @@
 Script to fetch regression data for OpenShift components.
 
 Usage:
-    python3 list_regressions.py --view <view> [--components comp1 comp2 ...] [--short]
+    python3 list_regressions.py --view <view> [--components comp1 comp2 ...] [--exclude-components comp1 comp2 ...] [--short]
     python3 list_regressions.py --view <view> --team "Team Name" [--short]
     python3 list_regressions.py --view <view> --test-name "exact test name"
     python3 list_regressions.py --view <view> --test-name-contains "substring"
@@ -250,6 +250,47 @@ def filter_by_components(data: list, components: list = None) -> list:
           file=sys.stderr)
     
     return filtered
+
+
+def exclude_components(data: list, excluded: list = None) -> tuple[list, dict]:
+    """
+    Drop regressions whose component matches an excluded component filter.
+
+    Matching is the same as for --components (see component_matches). Call
+    this after the view filter, so the per-filter counts reflect the view's
+    open/closed state.
+
+    Args:
+        data: List of regression dictionaries
+        excluded: Optional list of component filters to exclude
+
+    Returns:
+        Tuple of (retained regressions, per-filter counts of what was dropped:
+        total, open and open_untriaged regressions matching that filter)
+    """
+    if not excluded:
+        return data, {}
+
+    counts = {name: {"total": 0, "open": 0, "open_untriaged": 0} for name in excluded}
+    retained = []
+    for regression in data:
+        matched = [name for name in excluded
+                   if component_matches(regression.get('component', ''), name)]
+        if not matched:
+            retained.append(regression)
+            continue
+        is_open = regression.get('closed') is None
+        for name in matched:
+            counts[name]["total"] += 1
+            if is_open:
+                counts[name]["open"] += 1
+                if not regression.get('triages'):
+                    counts[name]["open_untriaged"] += 1
+
+    print(f"Excluded {len(data) - len(retained)} regressions for components: {', '.join(excluded)}",
+          file=sys.stderr)
+
+    return retained, counts
 
 
 def filter_by_test_name(data: list, test_name: str = None, test_name_contains: str = None) -> list:
@@ -706,6 +747,9 @@ Examples:
   # Filter by multiple components
   %(prog)s --view 4.21-main --components Monitoring etcd "kube-apiserver"
 
+  # All components except some (exclusion wins over --components)
+  %(prog)s --view 4.21-main --exclude-components "Networking / ovn-kubernetes" Monitoring
+
   # Short output mode (summaries only, no regression data)
   %(prog)s --view 4.17-main --short
 
@@ -732,6 +776,16 @@ Examples:
         help='Filter by component names (space-separated list, case-insensitive, '
              'hierarchy-aware: "Installer" also matches "Installer / openshift-installer", '
              '"Networking" matches "Networking / ovn-kubernetes", "Networking / router", etc.)'
+    )
+
+    parser.add_argument(
+        '--exclude-components',
+        type=str,
+        nargs='+',
+        default=None,
+        help='Exclude regressions of these components (space-separated list, same matching as '
+             '--components). Applied after every other filter; exclusion wins over --components '
+             'and --team. The output gains an "excluded_components" object with per-filter counts.'
     )
 
     parser.add_argument(
@@ -818,6 +872,10 @@ Examples:
     try:
         # Fetch regressions using derived release
         regressions = fetch_regressions(release)
+        if args.exclude_components and not isinstance(regressions, list):
+            # An error payload must not look like an empty, fully excluded inventory.
+            print("Error: unexpected response from the regressions API (expected a list).", file=sys.stderr)
+            return 1
 
         # Filter by components (always called to remove empty component names)
         if isinstance(regressions, list):
@@ -849,6 +907,11 @@ Examples:
             regressions, filtered_infra_count = exclude_suspected_infra_regressions(regressions)
             print(f"Filtered out {filtered_infra_count} suspected infrastructure regressions", 
                   file=sys.stderr)
+
+        # Drop excluded components last, so the counts describe what would otherwise be listed
+        excluded_counts = {}
+        if isinstance(regressions, list) and args.exclude_components:
+            regressions, excluded_counts = exclude_components(regressions, args.exclude_components)
 
         # Group regressions by component
         if isinstance(regressions, list):
@@ -898,6 +961,9 @@ Examples:
                 "summary": overall_summary,
                 "components": components
             }
+
+        if args.exclude_components:
+            output_data["excluded_components"] = excluded_counts
 
         # Format and print output
         output = format_output(output_data)

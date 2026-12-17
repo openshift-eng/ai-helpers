@@ -8,7 +8,7 @@ description: Use this skill for Component Readiness triage duty - holistically a
 ## Input
 
 ```
-bulk-triage-regressions <view> [--components comp1 comp2 ...] [--auto-triage] [--existing-only]
+bulk-triage-regressions <view> [--components comp1 comp2 ...] [--exclude-components comp1 comp2 ...] [--auto-triage] [--existing-only]
 bulk-triage-regressions --views <v1> <v2> ... --policy post-ga [--write-mode report|auto]
 ```
 
@@ -45,6 +45,7 @@ With `--policy post-ga`, first run `scripts/prepass.py` with the given views. Tr
 2. **Parse arguments**:
    - `view`: required, e.g. `5.0-main`
    - `--components`: component filter list, e.g. `Installer Unknown`. Matching is case-insensitive and hierarchy-aware: a filter matches the full component name or any ` / `-separated segment of it, so `Installer` also covers `Installer / openshift-installer`, and `Networking` covers `Networking / ovn-kubernetes`, `Networking / router`, and every other `Networking / *` component. If omitted, ask the user which components the duty covers.
+   - `--exclude-components`: components that opted out of this triage, matched like `--components` on the regression's own Sippy component. Exclusion wins over `--components`. See "Opted-out components" below.
    - `--auto-triage`: if present, triage buckets without per-bucket confirmation when confidence is high (see Phase 4). Default is to present findings and confirm before writing.
    - `--existing-only`: never file new JIRA issues; write only for matches to existing issues (see "Existing-only mode" in Phase 4).
 
@@ -52,8 +53,10 @@ With `--policy post-ga`, first run `scripts/prepass.py` with the given views. Tr
 
    ```bash
    python3 plugins/teams/skills/list-regressions/list_regressions.py \
-     --view <view> --components <components...>
+     --view <view> --components <components...> [--exclude-components <components...>]
    ```
+
+   **Opted-out components (`--exclude-components`).** Pass the list on **every** `list_regressions.py` call of the run, including refreshes. A regression whose own Sippy component is opted out is out of scope exactly like a closed one: it is never inventoried, clustered, deep-dived, assigned to a subagent, swept in step 5, listed as a leftover, or added to a triage record — wherever it surfaces (the listing, `fetch-related-triages` siblings, members of an existing triage, shared job runs). It may be read as evidence for another bucket, nothing more. When unsure whether an ID is in scope, check its `component` (`fetch-regression-details`) before using it. The rule follows the regression's component only: a regression filed under another component is handled as usual even when its root cause turns out to belong to an opted-out component, and an existing triage that already contains opted-out regressions may still be extended with in-scope IDs. `triage_regression.py` enforces the same list on writes (`--exclude-components`, or the `TRIAGE_EXCLUDE_COMPONENTS` environment variable) and refuses the whole call if any ID being added is opted out — drop that ID, never work around the refusal. If the runner provides a pre-computed scope file, its open regression IDs are the batch.
 
    Keep only **open, untriaged** regressions (empty `triages` array), but note recently-triaged ones — they are prime candidates for absorbing untriaged siblings.
 
@@ -310,6 +313,7 @@ Principles distilled from real mis-dispositions; full narratives in [case-notes.
 
 - `<view>`: Component Readiness view name (e.g., `5.0-main`). Required.
 - `--components`: Space-separated component name filters, case-insensitive and hierarchy-aware (e.g., `Installer` also matches `Installer / openshift-installer`; `Networking` matches `Networking / ovn-kubernetes`, `Networking / router`, ...). Required in practice for duty scoping.
+- `--exclude-components`: Space-separated component filters that opted out of this triage, matched like `--components` against the regression's own Sippy component; wins over `--components`. Their regressions are never batch members or write targets (see "Opted-out components" in Phase 1).
 - `--auto-triage`: Allow high-confidence buckets to be triaged without per-bucket confirmation. New bug filing always requires confirmation.
 - `--existing-only`: Record matches to existing triages/JIRA issues but never file new JIRA issues; new-bug buckets become report proposals (see "Existing-only mode" in Phase 4).
 - `--audit-closed`: Read-only closed-set audit mode (see "Closed-set audit mode") — justifies why every closed untriaged regression closed. Mutually exclusive with normal duty triage and with `--auto-triage`; performs no writes.
