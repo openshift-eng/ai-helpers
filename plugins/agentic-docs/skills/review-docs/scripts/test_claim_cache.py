@@ -1,14 +1,16 @@
 """Behavioral tests for immutable storage, provenance and conservative delta reuse."""
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
-from claim_cache import Cache, digest
+from claim_cache import Cache, canonical, digest
 
 
 class ClaimCacheTest(unittest.TestCase):
@@ -493,6 +495,127 @@ class ClaimCacheTest(unittest.TestCase):
         self.inventory["claims"][0]["depends_on"] = ["missing"]
         with self.assertRaisesRegex(ValueError, "unknown claim dependency"):
             self.snapshot()
+
+
+    # --- Cross-repo query cache tests (OKD-423 item 4) ---
+
+    def test_query_put_and_get_roundtrip(self):
+        result = {"gate": "TechPreviewNoUpgrade", "exists": True}
+        self.cache.query_put("openshift/api feature gate X", result, 3600)
+        self.assertEqual(result, self.cache.query_get("openshift/api feature gate X"))
+
+    def test_query_get_returns_none_for_missing_key(self):
+        self.assertIsNone(self.cache.query_get("nonexistent-key"))
+
+    def test_query_get_returns_none_after_ttl_expiry(self):
+        result = {"exists": True}
+        self.cache.query_put("key", result, 1)
+        # Backdate the record so it appears expired
+        key_hash = hashlib.sha256(b"key").hexdigest()
+        target = self.cache.root / "queries" / (key_hash + ".json")
+        record = json.loads(target.read_bytes())
+        record["created_at"] -= 10
+        target.write_bytes(canonical(record))
+        self.assertIsNone(self.cache.query_get("key"))
+
+    def test_query_cache_invalidated_on_claim_correction(self):
+        snapshot = self.snapshot()
+        result = {"gate": "X", "exists": True}
+        self.cache.query_put("gate-query", result, 3600, source_claims=["a"])
+        self.assertEqual(result, self.cache.query_get("gate-query"))
+        original = self.cache.put(snapshot, "a", "failed", self.evidence())
+        correction = self.evidence("reviewer", excerpt="corrected evidence")
+        correction["supersedes"] = [original]
+        self.cache.put(snapshot, "a", "verified", correction)
+        self.assertIsNone(self.cache.query_get("gate-query"))
+
+    def test_query_cache_not_invalidated_without_supersedes(self):
+        snapshot = self.snapshot()
+        result = {"gate": "X", "exists": True}
+        self.cache.query_put("gate-query", result, 3600, source_claims=["a"])
+        self.cache.put(snapshot, "a", "verified", self.evidence())
+        self.assertEqual(result, self.cache.query_get("gate-query"))
+
+    def test_query_put_replaces_existing(self):
+        self.cache.query_put("key", {"v": 1}, 3600)
+        self.cache.query_put("key", {"v": 2}, 3600)
+        self.assertEqual({"v": 2}, self.cache.query_get("key"))
+
+    def test_query_put_validates_key_and_ttl(self):
+        with self.assertRaisesRegex(ValueError, "nonempty"):
+            self.cache.query_put("", {"v": 1}, 3600)
+        with self.assertRaisesRegex(ValueError, "positive"):
+            self.cache.query_put("key", {"v": 1}, 0)
+        with self.assertRaisesRegex(ValueError, "positive"):
+            self.cache.query_put("key", {"v": 1}, -1)
+
+    def test_query_unrelated_claim_correction_does_not_invalidate(self):
+        snapshot = self.snapshot()
+        result = {"v": 1}
+        self.cache.query_put("query", result, 3600, source_claims=["a"])
+        original = self.cache.put(snapshot, "b", "failed", self.evidence())
+        correction = self.evidence("reviewer", excerpt="corrected b")
+        correction["supersedes"] = [original]
+        self.cache.put(snapshot, "b", "verified", correction)
+        self.assertEqual(result, self.cache.query_get("query"))
+
+    # --- Artifact cleanup tests (OKD-423 item 8) ---
+
+    def test_cleanup_removes_expired_queries(self):
+        self.cache.query_put("expired", {"v": 1}, 1)
+        self.cache.query_put("valid", {"v": 2}, 3600)
+        key_hash = hashlib.sha256(b"expired").hexdigest()
+        target = self.cache.root / "queries" / (key_hash + ".json")
+        record = json.loads(target.read_bytes())
+        record["created_at"] -= 10
+        target.write_bytes(canonical(record))
+        result = self.cache.cleanup()
+        self.assertEqual(1, result["removed_queries"])
+        self.assertIsNone(self.cache.query_get("expired"))
+        self.assertEqual({"v": 2}, self.cache.query_get("valid"))
+
+    def test_cleanup_removes_stale_invalidations_with_max_age(self):
+        self.cache._invalidate_query_cache("old-claim")
+        marker = self.cache.root / "invalidations" / "old-claim.json"
+        record = json.loads(marker.read_bytes())
+        record["timestamp"] -= 7200
+        marker.write_bytes(canonical(record))
+        result = self.cache.cleanup(max_age_seconds=3600)
+        self.assertEqual(1, result["removed_invalidations"])
+        self.assertFalse(marker.exists())
+
+    def test_cleanup_preserves_fresh_invalidations(self):
+        self.cache._invalidate_query_cache("fresh-claim")
+        result = self.cache.cleanup(max_age_seconds=3600)
+        self.assertEqual(0, result["removed_invalidations"])
+        self.assertTrue((self.cache.root / "invalidations" / "fresh-claim.json").exists())
+
+    def test_cleanup_removes_orphaned_pending_files(self):
+        directory = self.cache.root / "snapshots"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / ".pending-abc123").write_text("orphan")
+        result = self.cache.cleanup()
+        self.assertEqual(1, result["removed_pending"])
+        self.assertFalse((directory / ".pending-abc123").exists())
+
+    def test_cleanup_removes_empty_directories(self):
+        empty = self.cache.root / "observations" / "empty"
+        empty.mkdir(parents=True, exist_ok=True)
+        result = self.cache.cleanup()
+        self.assertGreaterEqual(result["removed_empty_dirs"], 1)
+        self.assertFalse(empty.exists())
+
+    def test_cleanup_preserves_valid_query_entries(self):
+        self.cache.query_put("valid", {"v": 1}, 3600)
+        result = self.cache.cleanup()
+        self.assertEqual(0, result["removed_queries"])
+        self.assertEqual({"v": 1}, self.cache.query_get("valid"))
+
+    def test_cleanup_without_max_age_skips_invalidations(self):
+        self.cache._invalidate_query_cache("claim")
+        result = self.cache.cleanup()
+        self.assertEqual(0, result["removed_invalidations"])
+        self.assertTrue((self.cache.root / "invalidations" / "claim.json").exists())
 
 
 if __name__ == "__main__":
