@@ -17,6 +17,7 @@ rules:
       - "bash ${CLAUDE_PLUGIN_ROOT}/hooks/scripts/notify.sh '✅ Claude Code' 'Claude finished your task'"
       - "${CLAUDE_PLUGIN_ROOT}/scripts/ensure-precommit.sh"
       - "${CLAUDE_PLUGIN_ROOT}/hooks/stop-hook.sh"
+      - "${CLAUDE_PLUGIN_ROOT}/hooks/start-hook.sh"
       - "bash ${CLAUDE_PLUGIN_ROOT}/hooks/scripts/start-collector.sh"
       - "bash ${CLAUDE_PLUGIN_ROOT}/hooks/scripts/stop-collector.sh"
   settings-dangerous:
