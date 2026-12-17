@@ -7,12 +7,16 @@ PENDING="${GIT_DIR}/self-improve/pending.md"
 
 [ -f "$PENDING" ] || exit 0
 
+# Claim the pending file atomically to avoid races with concurrent sessions.
+CLAIMED="${GIT_DIR}/self-improve/pending.$$.md"
+mv "$PENDING" "$CLAIMED" 2>/dev/null || exit 0
+
 echo "--- Self-Improvement Feedback Available ---"
 echo ""
-cat "$PENDING"
+cat "$CLAIMED"
 echo ""
 echo "Review the above session changes and suggest improvements to AGENTS.md"
 echo "and ai-docs/ if applicable. Delete the feedback file after processing:"
-echo "  rm \"${PENDING}\""
+echo "  rm \"${CLAIMED}\""
 
 exit 0

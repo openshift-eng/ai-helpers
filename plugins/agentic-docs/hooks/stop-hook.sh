@@ -8,17 +8,11 @@ REPO_PATH="${PWD}"
 # Ensure we are inside a git repository.
 git -C "$REPO_PATH" rev-parse --git-dir >/dev/null 2>&1 || exit 0
 
-# Resolve the remote tracking base branch via fallback chain.
+# Resolve the remote tracking base branch by iterating all remotes.
 BASE=""
-# 1. Try origin first.
-BASE=$(git -C "$REPO_PATH" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null \
-  | sed 's|^refs/remotes/||') || true
-# 2. If origin has no HEAD, try other remotes.
-if [ -z "$BASE" ]; then
-  BASE=$(git -C "$REPO_PATH" remote 2>/dev/null | while read -r r; do
-    git -C "$REPO_PATH" symbolic-ref "refs/remotes/$r/HEAD" 2>/dev/null && break
-  done | head -1 | sed 's|^refs/remotes/||') || true
-fi
+BASE=$(git -C "$REPO_PATH" remote 2>/dev/null | while read -r r; do
+  git -C "$REPO_PATH" symbolic-ref "refs/remotes/$r/HEAD" 2>/dev/null && break
+done | head -1 | sed 's|^refs/remotes/||') || true
 
 # Validate that BASE exists; skip committed-diff checks if not.
 BASE_VALID=false
@@ -46,8 +40,19 @@ GIT_DIR=$(git -C "$REPO_PATH" rev-parse --git-dir)
 OUTPUT_DIR="${GIT_DIR}/self-improve"
 mkdir -p "$OUTPUT_DIR"
 OUTPUT="${OUTPUT_DIR}/pending.md"
+TMP_OUTPUT="${OUTPUT_DIR}/pending.md.tmp"
+
+# Clean up temp file on failure.
+cleanup() { rm -f "$TMP_OUTPUT"; }
+trap cleanup EXIT
 
 {
+  # Separate from previous reports with a horizontal rule when appending.
+  if [ -f "$OUTPUT" ] && [ -s "$OUTPUT" ]; then
+    echo ""
+    echo "---"
+    echo ""
+  fi
   echo "# Self-Improve Feedback"
   echo ""
   echo "**Timestamp:** $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -85,6 +90,16 @@ OUTPUT="${OUTPUT_DIR}/pending.md"
   echo '```'
   git -C "$REPO_PATH" ls-files --others --exclude-standard 2>/dev/null || echo "(none)"
   echo '```'
-} > "$OUTPUT"
+} > "$TMP_OUTPUT"
+
+# Atomic write: append existing content, then rename.
+if [ -f "$OUTPUT" ] && [ -s "$OUTPUT" ]; then
+  cat "$OUTPUT" "$TMP_OUTPUT" > "${TMP_OUTPUT}.cat"
+  mv "${TMP_OUTPUT}.cat" "$TMP_OUTPUT"
+fi
+mv "$TMP_OUTPUT" "$OUTPUT"
+
+# Clear the trap since we succeeded.
+trap - EXIT
 
 exit 0

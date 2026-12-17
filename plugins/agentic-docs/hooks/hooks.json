@@ -1,12 +1,12 @@
 {
-  "description": "Collect session git changes at session end and surface them at session start for retrospective documentation improvement",
+  "description": "Collect session git changes at session end and surface them at session start for retrospective documentation improvement. Note: Claude Code's default SessionEnd budget is 1.5 seconds; users may need to raise it in their settings for reliable execution.",
   "hooks": {
     "SessionStart": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/start-hook.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/start-hook.sh\"",
             "timeout": 10
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/stop-hook.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/stop-hook.sh\"",
             "timeout": 10
           }
         ]
