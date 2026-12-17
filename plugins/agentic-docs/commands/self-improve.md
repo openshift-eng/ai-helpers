@@ -44,17 +44,36 @@ git -C "$REPO_PATH" rev-parse --git-dir >/dev/null 2>&1
 
 ### Step 2: Gather session changes
 
-Collect the diff that represents the current session's work. Use the scope
-argument to decide breadth:
+First, resolve the default branch dynamically — do not assume `main`:
+```bash
+_remote=$(git -C "$REPO_PATH" remote | head -1)
+BASE_BRANCH=$(git -C "$REPO_PATH" symbolic-ref "refs/remotes/${_remote}/HEAD" 2>/dev/null \
+  | sed "s|^refs/remotes/${_remote}/||") \
+  || BASE_BRANCH=$(git -C "$REPO_PATH" rev-parse --abbrev-ref "${_remote}/HEAD" 2>/dev/null) \
+  || BASE_BRANCH="main"
+```
+If neither method succeeds, ask the user which branch to compare against.
 
-- **changed** (default): `git diff HEAD` for unstaged changes plus
-  `git diff --cached` for staged changes, plus `git log --oneline main..HEAD`
-  for commits on the current branch.
+Collect all four categories of session changes using the resolved base branch:
+
+- **(a) Committed branch changes**: `git diff ${BASE_BRANCH}..HEAD` — the full
+  diff of commits on the current branch since it diverged from the base.
+- **(b) Working-tree changes**: `git diff HEAD` — unstaged modifications to
+  tracked files.
+- **(c) Staged changes**: `git diff --cached` — changes added to the index but
+  not yet committed.
+- **(d) Untracked files**: `git ls-files --others --exclude-standard` — new
+  files not yet tracked by git.
+
+Use the scope argument to decide breadth:
+
+- **changed** (default): Collect all four categories above, plus
+  `git log --oneline ${BASE_BRANCH}..HEAD` for the commit history.
 - **full**: Read the entire `AGENTS.md` and `ai-docs/` tree regardless of
   whether they changed.
 
 For the `changed` scope, also collect:
-- Files added or removed (`git diff --name-status`)
+- Files added or removed (`git diff --name-status ${BASE_BRANCH}..HEAD`)
 - New Makefile targets, env vars, or CLI flags introduced in the diff
 - New or modified test files and their patterns
 
@@ -72,8 +91,10 @@ appear in the diff or that document areas affected by the diff.
 
 ### Step 4: Analyze and generate suggestions
 
-For each category below, compare the session diff against existing
-documentation and identify gaps, staleness, or opportunities:
+For each category below, compare all four change sets — committed branch
+changes (a), working-tree changes (b), staged changes (c), and untracked
+files (d) — against existing documentation and identify gaps, staleness, or
+opportunities:
 
 **4a. Build & development commands**
 - New or changed Makefile targets not reflected in `AGENTS.md` or

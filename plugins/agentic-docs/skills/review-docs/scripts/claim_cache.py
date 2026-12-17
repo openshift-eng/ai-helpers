@@ -475,7 +475,7 @@ class Cache:
         if time.time() - record["created_at"] > record["ttl_seconds"]:
             return None
         for claim_id in record.get("source_claims", []):
-            marker = self.root / "invalidations" / (claim_id + ".json")
+            marker = self.root / "invalidations" / (self._claim_id_hash(claim_id) + ".json")
             if marker.exists():
                 try:
                     inv = json.loads(marker.read_bytes())
@@ -485,13 +485,18 @@ class Cache:
                     pass
         return record["result"]
 
+    @staticmethod
+    def _claim_id_hash(claim_id):
+        """Hash a claim ID for safe use as a filename."""
+        return hashlib.sha256(claim_id.encode()).hexdigest()
+
     def _invalidate_query_cache(self, claim_id):
         """Write an invalidation marker when a claim is corrected."""
         directory = self.root / "invalidations"
         directory.mkdir(parents=True, exist_ok=True)
         record = {"schema": SCHEMA, "kind": "invalidation",
                   "claim": claim_id, "timestamp": time.time()}
-        target = directory / (claim_id + ".json")
+        target = directory / (self._claim_id_hash(claim_id) + ".json")
         target.write_bytes(canonical(record))
 
     def cleanup(self, max_age_seconds=None):

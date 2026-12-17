@@ -549,6 +549,18 @@ class ClaimCacheTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "positive"):
             self.cache.query_put("key", {"v": 1}, -1)
 
+    def test_query_cache_invalidation_hashes_path_unsafe_claim_ids(self):
+        snapshot = self.snapshot()
+        unsafe_id = "../../etc/passwd"
+        result = {"v": 1}
+        self.cache.query_put("q", result, 3600, source_claims=[unsafe_id])
+        self.cache._invalidate_query_cache(unsafe_id)
+        marker_hash = Cache._claim_id_hash(unsafe_id)
+        marker = self.cache.root / "invalidations" / (marker_hash + ".json")
+        self.assertTrue(marker.exists())
+        self.assertFalse((self.cache.root / "invalidations" / (unsafe_id + ".json")).exists())
+        self.assertIsNone(self.cache.query_get("q"))
+
     def test_query_unrelated_claim_correction_does_not_invalidate(self):
         snapshot = self.snapshot()
         result = {"v": 1}
@@ -576,7 +588,7 @@ class ClaimCacheTest(unittest.TestCase):
 
     def test_cleanup_removes_stale_invalidations_with_max_age(self):
         self.cache._invalidate_query_cache("old-claim")
-        marker = self.cache.root / "invalidations" / "old-claim.json"
+        marker = self.cache.root / "invalidations" / (Cache._claim_id_hash("old-claim") + ".json")
         record = json.loads(marker.read_bytes())
         record["timestamp"] -= 7200
         marker.write_bytes(canonical(record))
@@ -588,7 +600,7 @@ class ClaimCacheTest(unittest.TestCase):
         self.cache._invalidate_query_cache("fresh-claim")
         result = self.cache.cleanup(max_age_seconds=3600)
         self.assertEqual(0, result["removed_invalidations"])
-        self.assertTrue((self.cache.root / "invalidations" / "fresh-claim.json").exists())
+        self.assertTrue((self.cache.root / "invalidations" / (Cache._claim_id_hash("fresh-claim") + ".json")).exists())
 
     def test_cleanup_removes_orphaned_pending_files(self):
         directory = self.cache.root / "snapshots"
@@ -615,7 +627,7 @@ class ClaimCacheTest(unittest.TestCase):
         self.cache._invalidate_query_cache("claim")
         result = self.cache.cleanup()
         self.assertEqual(0, result["removed_invalidations"])
-        self.assertTrue((self.cache.root / "invalidations" / "claim.json").exists())
+        self.assertTrue((self.cache.root / "invalidations" / (Cache._claim_id_hash("claim") + ".json")).exists())
 
 
 if __name__ == "__main__":
