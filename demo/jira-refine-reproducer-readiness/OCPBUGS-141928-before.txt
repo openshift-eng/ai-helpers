@@ -1,0 +1,41 @@
+JIRA TRIAGE DEMO — BEFORE REPRODUCER READINESS
+================================================
+
+Issue: OCPBUGS-141928
+Workflow: jira-refine before PR #882
+Source: local solve specification for the issue
+
+PROBLEM STATEMENT
+-----------------
+The ovnkube-identity pod does not start successfully on OpenShift 4.22
+control-plane nodes after the node container runtime is migrated from runc to
+crun.
+
+OBSERVED ERROR
+--------------
+runtime/cgo: pthread_create failed: Operation not permitted
+
+CURRENT TRIAGE FINDING
+----------------------
+The failure is consistent with a crun/seccomp restriction affecting the
+thread-creation syscall used by the identity binary. The issue appears to
+affect the ovnkube-identity workload and may prevent both webhook and
+CSR-approver functionality from starting.
+
+DISPOSITION
+-----------
+NEEDS_INFO
+
+MISSING INFORMATION
+-------------------
+- Exact OpenShift build and OVN-Kubernetes version
+- Exact runtime migration procedure and node state before/after migration
+- Complete ovnkube-identity pod description and events
+- Rendered DaemonSet or deployment security context
+- Complete container logs and relevant node/runtime logs
+- Confirmation that both webhook and CSR-approver paths are affected
+
+NEXT STEP
+---------
+Request the missing environment, manifest, and log evidence before making or
+validating a fix.

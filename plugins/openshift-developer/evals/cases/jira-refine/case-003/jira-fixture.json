@@ -1,0 +1,37 @@
+{
+  "snapshot": "Synthetic incomplete networking bug for reproducer-readiness evaluation.",
+  "resolutions": ["Done", "Done-Errata", "Won't Do", "Not a Bug", "Cannot Reproduce", "Duplicate", "Obsolete"],
+  "transitions": [
+    {"id": "11", "name": "New", "category": "To Do"},
+    {"id": "21", "name": "ASSIGNED", "category": "In Progress"},
+    {"id": "81", "name": "Closed", "category": "Done"}
+  ],
+  "issues": {
+    "OCPBUGS-155001": {
+      "key": "OCPBUGS-155001",
+      "browse_url": "https://redhat.atlassian.net/browse/OCPBUGS-155001",
+      "summary": "Intermittent pod connectivity loss after worker restart",
+      "issue_type": "Bug",
+      "status": "New",
+      "resolution": null,
+      "priority": "Major",
+      "severity": "Important",
+      "release_blocker": null,
+      "components": ["Networking / ovn-kubernetes"],
+      "versions": ["4.22"],
+      "fixVersions": [],
+      "target_version": [],
+      "target_backport_versions": null,
+      "labels": [],
+      "created": "2026-11-30T10:00:00+00:00",
+      "updated": "2026-11-30T10:00:00+00:00",
+      "reporter": "bug-reporter",
+      "assignee": "networking-team",
+      "description": "**Description of problem:**\n\nPods intermittently lose connectivity after a worker restart. The problem appears to affect traffic between pods on different workers.\n\n**Steps to reproduce:**\n\n1. Restart a worker.\n2. Run traffic between pods.\n3. Connectivity may fail.\n\n**Expected results:**\n\nPod-to-pod traffic should remain available.\n\n**Actual results:**\n\nSome pod-to-pod connections fail after the restart.",
+      "issue_links": [],
+      "remote_links": [],
+      "comments": [],
+      "changelog": []
+    }
+  }
+}
