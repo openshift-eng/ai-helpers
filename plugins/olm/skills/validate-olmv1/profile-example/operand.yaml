@@ -1,0 +1,8 @@
+# Replace with the operator's operand CR(s).
+apiVersion: example.io/v1
+kind: Sample
+metadata:
+  name: cluster
+  namespace: sample-system
+spec:
+  managementState: Managed

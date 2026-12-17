@@ -198,7 +198,7 @@
       "name": "olm",
       "source": "./plugins/olm",
       "description": "OLM (Operator Lifecycle Manager) plugin for operator management and debugging",
-      "version": "0.1.3",
+      "version": "0.2.0",
       "category": "openshift",
       "keywords": [
         "olm",
