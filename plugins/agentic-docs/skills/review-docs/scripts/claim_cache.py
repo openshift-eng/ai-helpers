@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 SCHEMA = 1
 STATUSES = {"verified", "failed", "unverified"}
@@ -226,10 +227,13 @@ class Cache:
         for prior in supersedes:
             # Existence under this exact context also excludes cross-claim replacement.
             self.read("observations/" + context, prior)
-        return self.publish("observations/" + context,
-                            {"schema": SCHEMA, "kind": "observation", "context": context,
-                             "snapshot": snapshot_id, "claim": identifier,
-                             "status": status, "payload": evidence})
+        result = self.publish("observations/" + context,
+                              {"schema": SCHEMA, "kind": "observation", "context": context,
+                               "snapshot": snapshot_id, "claim": identifier,
+                               "status": status, "payload": evidence})
+        if supersedes:
+            self._invalidate_query_cache(identifier)
+        return result
 
     def observations(self, snapshot_id, identifier):
         snapshot = self.read("snapshots", snapshot_id)
@@ -439,6 +443,115 @@ class Cache:
                 "retained": retained, "removed_records": removed,
                 "receipt_batches": len([item for item in receipts if item])}
 
+    def query_put(self, key, result, ttl_seconds, source_claims=None):
+        """Store a cross-repo query result with TTL."""
+        if not key or not isinstance(key, str):
+            raise ValueError("query key must be a nonempty string")
+        if not isinstance(ttl_seconds, int) or ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be a positive integer")
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        directory = self.root / "queries"
+        directory.mkdir(parents=True, exist_ok=True)
+        record = {"schema": SCHEMA, "kind": "query_cache", "key_hash": key_hash,
+                  "result": result, "created_at": time.time(),
+                  "ttl_seconds": ttl_seconds,
+                  "source_claims": sorted(set(source_claims or []))}
+        target = directory / (key_hash + ".json")
+        target.write_bytes(canonical(record))
+        return key_hash
+
+    def query_get(self, key):
+        """Look up a cached cross-repo query result by key."""
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        target = self.root / "queries" / (key_hash + ".json")
+        if not target.exists():
+            return None
+        try:
+            record = json.loads(target.read_bytes())
+        except (json.JSONDecodeError, OSError):
+            return None
+        if record.get("schema") != SCHEMA or record.get("kind") != "query_cache":
+            return None
+        if time.time() - record["created_at"] > record["ttl_seconds"]:
+            return None
+        for claim_id in record.get("source_claims", []):
+            marker = self.root / "invalidations" / (self._claim_id_hash(claim_id) + ".json")
+            if marker.exists():
+                try:
+                    inv = json.loads(marker.read_bytes())
+                    if inv.get("timestamp", 0) > record["created_at"]:
+                        return None
+                except (json.JSONDecodeError, OSError):
+                    pass
+        return record["result"]
+
+    @staticmethod
+    def _claim_id_hash(claim_id):
+        """Hash a claim ID for safe use as a filename."""
+        return hashlib.sha256(claim_id.encode()).hexdigest()
+
+    def _invalidate_query_cache(self, claim_id):
+        """Write an invalidation marker when a claim is corrected."""
+        directory = self.root / "invalidations"
+        directory.mkdir(parents=True, exist_ok=True)
+        record = {"schema": SCHEMA, "kind": "invalidation",
+                  "claim": claim_id, "timestamp": time.time()}
+        target = directory / (self._claim_id_hash(claim_id) + ".json")
+        target.write_bytes(canonical(record))
+
+    def cleanup(self, max_age_seconds=None):
+        """Remove expired query cache entries, stale markers, and empty directories."""
+        now = time.time()
+        removed_queries = 0
+        removed_invalidations = 0
+        removed_pending = 0
+        removed_dirs = 0
+
+        queries_dir = self.root / "queries"
+        if queries_dir.exists():
+            for path in sorted(queries_dir.glob("*.json")):
+                try:
+                    record = json.loads(path.read_bytes())
+                    if record.get("kind") != "query_cache":
+                        continue
+                    expired = now - record.get("created_at", 0) > record.get("ttl_seconds", 0)
+                    stale = (max_age_seconds is not None and
+                             now - record.get("created_at", 0) > max_age_seconds)
+                    if expired or stale:
+                        path.unlink()
+                        removed_queries += 1
+                except (json.JSONDecodeError, OSError):
+                    pass
+
+        inv_dir = self.root / "invalidations"
+        if inv_dir.exists() and max_age_seconds is not None:
+            for path in sorted(inv_dir.glob("*.json")):
+                try:
+                    record = json.loads(path.read_bytes())
+                    if now - record.get("timestamp", 0) > max_age_seconds:
+                        path.unlink()
+                        removed_invalidations += 1
+                except (json.JSONDecodeError, OSError):
+                    pass
+
+        for path in sorted(self.root.rglob(".pending-*")):
+            if path.is_file():
+                path.unlink()
+                removed_pending += 1
+
+        for dirpath in sorted(self.root.rglob("*"), reverse=True):
+            if dirpath.is_dir() and dirpath != self.root and not any(dirpath.iterdir()):
+                try:
+                    dirpath.rmdir()
+                    removed_dirs += 1
+                except OSError:
+                    pass
+
+        return {"schema": SCHEMA, "removed_queries": removed_queries,
+                "removed_invalidations": removed_invalidations,
+                "removed_pending": removed_pending,
+                "removed_empty_dirs": removed_dirs}
+
     @staticmethod
     def same_source_bytes(previous, current):
         """Allow a new local commit only when snapshot refreshed identical bytes."""
@@ -507,6 +620,15 @@ def main():
     plan.add_argument("--previous")
     compact = commands.add_parser("compact")
     compact.add_argument("--snapshot", required=True)
+    query_cmd = commands.add_parser("cache-query")
+    query_cmd.add_argument("--key", required=True)
+    query_put_cmd = commands.add_parser("cache-query-put")
+    query_put_cmd.add_argument("--key", required=True)
+    query_put_cmd.add_argument("--result", required=True)
+    query_put_cmd.add_argument("--ttl", required=True, type=int)
+    query_put_cmd.add_argument("--source-claims", nargs="*", default=[])
+    cleanup_cmd = commands.add_parser("cleanup")
+    cleanup_cmd.add_argument("--max-age", type=int, default=None)
     args = parser.parse_args()
     cache = Cache(args.cache)
     try:
@@ -520,8 +642,16 @@ def main():
             result = cache.observations(args.snapshot, args.claim)
         elif args.command == "plan":
             result = cache.plan(args.current, args.previous)
-        else:
+        elif args.command == "compact":
             result = cache.compact(args.snapshot)
+        elif args.command == "cache-query":
+            result = {"result": cache.query_get(args.key)}
+        elif args.command == "cache-query-put":
+            result = {"key": cache.query_put(args.key,
+                                              json.loads(Path(args.result).read_text()),
+                                              args.ttl, args.source_claims)}
+        elif args.command == "cleanup":
+            result = cache.cleanup(args.max_age)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         parser.exit(2, "claim-cache: " + str(error) + "\n")
     print(json.dumps(result, sort_keys=True, indent=2))

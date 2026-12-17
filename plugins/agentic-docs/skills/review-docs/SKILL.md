@@ -421,6 +421,39 @@ Repeat `put`/`get` for selected claims. Never use a fixer snapshot as the baseli
 Omit `--previous` for full review. Edits, context changes, and dependencies need
 checks; unrelated line shifts do not. Extract new claims from changed sections.
 
+### 6. Cache cross-repo query results
+
+Cache expensive cross-repository verification results for reuse across
+sessions. Use the `cache-query` and `cache-query-put` commands:
+
+```bash
+# Check for a cached result before querying a cross-repo source
+CACHED=$(python3 "$CACHE_HELPER" --cache "$CACHE_DIR" cache-query --key "$QUERY_KEY")
+HIT=$(echo "$CACHED" | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; print("true" if r is not None else "false")')
+
+# Store a cross-repo result with TTL and optional source claim references
+python3 "$CACHE_HELPER" --cache "$CACHE_DIR" cache-query-put \
+  --key "$QUERY_KEY" --result "$RESULT_FILE" --ttl 86400 \
+  --source-claims claim-id-1 claim-id-2
+```
+
+Cached entries expire after `--ttl` seconds. When a claim referenced by
+`--source-claims` is corrected via `supersedes`, all query cache entries
+mentioning that claim are automatically invalidated.
+
+### 7. Clean expired artifacts
+
+Remove expired query cache entries, stale invalidation markers, orphaned
+temporary files, and empty directories:
+
+```bash
+python3 "$CACHE_HELPER" --cache "$CACHE_DIR" cleanup [--max-age SECONDS]
+```
+
+Without `--max-age`, removes only expired query cache entries, orphaned
+files, and empty directories. With `--max-age`, also removes invalidation
+markers older than the specified age in seconds.
+
 ### Reuse rules
 
 Keys include repo identity/commit, document/claim hashes, source scope, and policy
