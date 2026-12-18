@@ -1,452 +1,340 @@
 ---
 name: e2e-test-lifecycle
-description: Manage OpenShift Ginkgo e2e test suite membership, lifecycle promotion, and shard rebalancing using OTE labels and Sippy data
+description: Manage OpenShift Ginkgo e2e test suite membership and lifecycle promotion using explicit ote.Suites declarations, Sippy stability data, and agent-driven shard rebalancing
 ---
 
 # E2E Test Lifecycle Management
 
-Manage OpenShift Ginkgo e2e tests: organize them into a hierarchical,
-label-driven suite model, promote them through the lifecycle based on
-stability data, and rebalance shards for predictable CI job runtimes.
+Manage OpenShift Ginkgo e2e tests under the four-suite model — `candidate`,
+`active`, `stable`, `minimal` — where **suite membership is the only lifecycle
+concept**. Each test declares the suites it belongs to directly with
+`ote.Suites(...)`; a scheduled lifecycle agent promotes tests forward on
+measured evidence by opening pull requests, and rebalances shards by rewriting
+suite names. Tests are never demoted.
 
 This skill implements the conventions defined in the **"Test Suites"**
-enhancement (openshift/enhancements). When guidance here conflicts with
-older material, the enhancement is authoritative.
+enhancement (openshift/enhancements). When guidance here conflicts with older
+material, the enhancement is authoritative.
 
 ## When to Use This Skill
 
 Use this skill when you need to:
 
-- Assign a test to a suite or move it between suites
-- Initialize labels for an existing repo's tests for the first time
-  (bulk-classify existing conformance tests into `stable` vs `active`)
-- Promote tests from `active` to `stable` based on pass rate and age
-- Identify tests in `openshift/conformance` that should migrate to
-  feature-specific or `active`/`stable` suites
-- Rebalance test shards (`stable-01`, `stable-02`, etc.) based on job
-  runtime data
+- Assign a candidate shard to a new conformance test
+- Promote a test from `candidate` to `active`, or `active` to `stable`
+- Designate a stable test as core (`minimal`)
+- Rebalance shards (`active-01`, `stable-02`, etc.) based on job runtime data
+- Register a new shard (origin static suite + `openshift/release` CI job)
+- Seed suite membership for an existing repo's tests during migration
+- Declare or review a dedicated suite (own-job tests such as etcd scaling)
 - Audit suite membership for a component or SIG
-- Set a test's lifecycle to `Informing()` during its stabilization period
-- Create or modify feature suites that compose into the new suite hierarchy
-- Set up or manage spot-check suites/jobs for features requiring uncommon
-  cluster configurations
-- Monitor spot-check job pass status and flag overdue runs in Component
-  Readiness
+- Notify owning teams about broken or stalled `candidate` tests
+- Evaluate whether a test first appeared outside `candidate` without an
+  approved override
 
 ## Prerequisites
 
-1. **Repository context**: Must be run inside a repository containing
-   OpenShift Ginkgo e2e tests. This is typically `openshift/origin` but
-   increasingly component repos using the OpenShift Tests Extension (OTE)
-   framework, plus `openshift/kubernetes` (special-cased below).
+1. **Repository context**: typically `openshift/origin`, an OTE component
+   repo, or `openshift/kubernetes` (special-cased below). The lifecycle agent
+   works from **source** — it never runs `openshift-tests` and needs no
+   cluster. Building a repo's test binary is only needed to list/verify
+   tests (see [Listing a Repo's Tests](#listing-a-repos-tests)).
 
-2. **Build the repo's test binary** so you can list its tests. Listing and
-   labeling never contact a running cluster.
-   - origin: `make build` produces `openshift-tests`. `list` runs without a
-     `KUBECONFIG`, but a few tests are registered by Ginkgo container bodies
-     that read cluster config at tree-build time, so without a *parseable*
-     `KUBECONFIG` the list is silently **incomplete** (a fake one restores the
-     full set — see [Listing Tests](#listing-tests-and-their-metadata)); the
-     cluster is never contacted either way.
-   - OTE component repos / `openshift/kubernetes`: build the repo's
-     extension binary (`*-tests-ext`; o/k builds `k8s-tests-ext`). These list
-     with no kubeconfig at all.
+2. **Sippy and BigQuery access**: for test pass rates, first appearance,
+   per-variant results, Component Readiness regressions, and test durations
+   (used for promotion and shard-balancing decisions). See
+   [Querying Sippy for Promotion Decisions](#querying-sippy-for-promotion-decisions)
+   for which skill provides each.
 
-3. **Sippy access**: only for querying test pass rates and job runtimes
-   (used for promotion and shard-balancing decisions, not for listing or
-   labeling). Use the `ci:fetch-test-runs` and `ci:ask-sippy` skills;
-   authentication may be required via `ci:oc-auth`.
+3. **Repository list**: the authoritative list of test-producing repositories
+   is the set of static OTE extensions registered in origin. Start from that
+   list and walk each repository's test source.
 
-## Suite Architecture
+## The Suite Model
 
-### Legacy Suites (Shrink Over Time)
+```text
+candidate --(3 weeks, >=95%)--> active --(2 releases, >=98%)--> stable --(designated core)--> minimal
+```
 
-The current flat suites are overcrowded. Under the enhancement they are
-replaced by minimal conformance suites that contain **only** core
-smoke-test functionality confirming nothing is seriously broken in an
-OpenShift cluster:
+| Suite | Contains | Runs on | Component Readiness | Promotion out |
+|-------|----------|---------|---------------------|---------------|
+| `candidate` | New and recently-added tests, plus today's informing tests | Dedicated periodic jobs only | No | Agent: at least 3 weeks in `candidate`, `>= 95%` pass rate |
+| `active` | Tests graduated from `candidate`; existing flaky tests | Periodic jobs only | Yes | Agent: `>= 98%` pass rate, at least 2 OCP releases since first appearance, no per-variant regressions |
+| `stable` | Tests with proven stability | Payloads and periodics | Yes | Human or agent designates the test as critical product functionality |
+| `minimal` | Core cluster functionality; logically part of `stable` | Presubmits, payloads, periodics, and every `stable-01` run | Yes | — |
 
-| Legacy suite (today) | Target minimal suite (enhancement) |
-|----------------------|-------------------------------------|
-| `openshift/conformance/parallel` | `openshift/conformance/parallel/minimal` |
-| `openshift/conformance/serial` | `openshift/conformance/serial/minimal` |
-| `openshift/conformance` (union) | union of the two `/minimal` suites |
+Key properties:
 
-**Minimal conformance membership is label-driven.** A test belongs to
-minimal conformance if and only if it carries the `Conformance` label; the
-`.../minimal` suites are defined by a `Qualifiers` CEL expression that
-filters on that label (see
-[Minimal Conformance Is Label-Driven](#minimal-conformance-is-label-driven)).
-Only tests verifying the most fundamental cluster smoke-test functionality
-should carry the label. Most tests should NOT.
+- **Membership is explicit and per test.** A test declares its suites with
+  `ote.Suites(names...)`, which emits one reserved-prefix Ginkgo label per
+  suite. Ginkgo labels are not part of the test name, so changing a test's
+  suites never changes its name or breaks its history — unlike the legacy
+  conformance name strings (`[Suite:openshift/conformance/...]`), which are
+  deprecated. The label encoding
+  (Ginkgo labels cannot contain `/`) is encapsulated in OTE: `ote.Suites`
+  encodes, `ote.GetSuites` decodes, and `ote.SuiteQualifier(name)` builds
+  a suite's selection expression from the plain suite name.
+- **Gating is per job, not per test.** Whether a failure matters is a
+  property of where the suite runs (see the table), not a per-test flag.
+  `candidate`/`active` never run on payloads or presubmits; `stable` and
+  `minimal` gate payloads.
+- **`minimal` is part of `stable`.** It exists in both modes and is never
+  sharded. Each mode's `minimal` declares that mode's `stable-01` as its
+  parent, so a `stable-01` run includes all of `minimal`. A test promoted to
+  `minimal` *moves* out of its stable shard instead of being listed in both.
+  Presubmits run `minimal` directly.
+- **No demotion, ever.** A test that starts failing is a regression (caught
+  by Component Readiness; a release blocker for `stable`/`minimal`), not
+  grounds to move it back. Neither the agent nor humans demote tests.
+- **Suite names carry mode and shard**: `openshift/conformance/parallel/active-02`,
+  `openshift/conformance/serial/stable-01`. Every sharded suite starts with a
+  single `01` shard; the agent adds shards only when a suite's runtime
+  demands it. `minimal` is never sharded.
 
-### New Suite Hierarchy
+### Native Informing()/Blocking() Handling
 
-Tests graduate through a lifecycle of suites. Feature suites compose into
-these parent suites. **`active` is explicitly sharded** too
-(`active-01`, `active-serial-01`), consistent with `stable`:
+OTE's native per-test lifecycle (`Informing()` / `Blocking()`) is **not**
+replaced: other systems still consume it, and a test keeps whatever it
+already declares. The executor reads that field to decide whether a failure
+is fatal, and it **defaults to blocking** when absent. Suite membership and
+this field are tied together by a single agent action:
 
-| Suite | Purpose | Parallelism |
-|-------|---------|-------------|
-| `openshift/conformance/parallel/minimal` | Parallel tests carrying the `Conformance` label | parallel |
-| `openshift/conformance/serial/minimal` | Serial tests carrying the `Conformance` label | serial |
-| `openshift/active-01` | Recent or actively developed features, parallel, shard 1 | parallel |
-| `openshift/active-serial-01` | Recent or actively developed features, serial, shard 1 | serial |
-| `openshift/stable-NN` | Graduated stable tests, parallel, explicitly sharded (`stable-01`, `stable-02`) | parallel |
-| `openshift/stable-serial-NN` | Graduated stable tests, serial, explicitly sharded | serial |
-| `openshift/spot-check/<feature>` | Tests requiring uncommon cluster configs, owned by a component team | varies |
+> When promoting a test out of `candidate` (into `active`), the agent removes
+> any `Informing()` the test carries. It never adds `Informing()` or
+> `Blocking()` anywhere.
 
-### Roles
+Consequences: `candidate` tests keep whatever native lifecycle they have
+(their failures are harmless regardless, because `candidate` runs only in
+dedicated periodics); `active`/`stable`/`minimal` tests never carry
+`Informing()`, so they are natively blocking — `active` reddens its periodic
+(seen by Component Readiness) without gating payloads, and `stable`/`minimal`
+gate payloads. CodeRabbit flags inconsistencies (for example an `active` test
+still carrying `Informing()`) in review; there is no build-time check.
 
-- **Test author** — a developer contributing tests for a component. Adds
-  new tests, declares feature suites, marks tests `Informing()`.
-- **QSE engineer** (quality staff engineer) — responsible for suite
-  management and test graduation. Reviews pass rates, removes `Informing()`,
-  moves feature suites between parents, and balances shards.
+## Declaring Suites
 
-### Feature Suites
-
-Teams define feature-specific suites (e.g., `openshift/network/ipsec`,
-`openshift/etcd/scaling`) that compose into the parent suites above via
-OTE's `Parents` field. A feature suite moves between parent suites over
-time (e.g., from `active-01` to `stable-01`) by changing its parent
-declaration.
-
-### Composition Model
-
-OTE supports suite composition through the `Parents` field. A child suite's
-tests are automatically included when the parent suite runs:
+A test declares its suites inline at its own definition:
 
 ```go
-ext.AddSuite(e.Suite{
-    Name:    "mycomponent/feature-x",
-    Parents: []string{"openshift/active-01"},
-})
+g.It("should do the thing", ote.Suites("openshift/conformance/parallel/candidate-03"), func() { ... })
 ```
 
-To move a feature suite from `active` to `stable-01`, update its parent:
+Before writing `ote.Suites(...)` into a repository:
+
+- **The repo must vendor an OTE version that has it.** `Suites`,
+  `SuiteQualifier`, and `GetSuites` were added in
+  openshift-eng/openshift-tests-extension#89 (merge commit `0ad6a1d`). If
+  the repo pins an older OTE, the first suite-assignment PR into it must also
+  bump the dependency (`go get github.com/openshift-eng/openshift-tests-extension@<sha>`,
+  `go mod tidy`, `go mod vendor`) and commit any newly vendored files.
+- **Import alias.** Use the alias origin uses throughout:
+  `ote "github.com/openshift-eng/openshift-tests-extension/pkg/ginkgo"`. Add
+  the import if the file does not already have it.
+- **Suite names are restricted.** A name may contain only letters, digits,
+  `-`, `_`, and `/`; in particular it must not contain `.`. `ote.Suites`
+  panics on any other name, and because decorators run while the Ginkgo tree
+  is built, a bad name makes the **whole test binary** fail to list or run,
+  not just that one test. Check every name you write, especially names of
+  new shards and dedicated suites.
+- **Keep the decorator on the `g.It` line**, as in the example above:
+  `g.It("name", ote.Suites("openshift/conformance/parallel/candidate-03"), func() {`.
+  Putting `ote.Suites(...)` on
+  its own line makes gofmt re-indent the whole test body, which turns a
+  one-line change into hundreds of changed lines and buries the real edit in
+  review and `git blame`. If the `g.It` already has decorators on their own
+  lines (for example `ote.Informing()`), add `ote.Suites(...)` alongside them
+  instead.
+
+Origin defines the lifecycle suites in its static suite table. Because
+membership is declared on the test, each suite's qualifier is a trivial
+lookup that can be generated rather than hand-written. When registering a
+shard, copy the run settings from the existing conformance suite of the same
+mode, and do not set `Parents` (`minimal` is the one exception, below):
 
 ```go
-ext.AddSuite(e.Suite{
-    Name:    "mycomponent/feature-x",
-    Parents: []string{"openshift/stable-01"},
-})
+// parallel shards: settings from openshift/conformance/parallel
+ginkgo.TestSuite{
+    Name:                 "openshift/conformance/parallel/stable-01",
+    Description:          templates.LongDesc(`...`),
+    Qualifiers:           []string{withStandardEarlyOrLateTests(ote.SuiteQualifier("openshift/conformance/parallel/stable-01"))},
+    Parallelism:          30,
+    MaximumAllowedFlakes: 15,
+}
+
+// serial shards: settings from openshift/conformance/serial
+ginkgo.TestSuite{
+    Name:        "openshift/conformance/serial/stable-01",
+    Description: templates.LongDesc(`...`),
+    Qualifiers:  []string{withStandardEarlyOrLateTests(ote.SuiteQualifier("openshift/conformance/serial/stable-01"))},
+    Parallelism: 1,
+    TestTimeout: 40 * time.Minute,
+}
 ```
 
-Global suites can also use CEL qualifier expressions to filter tests by
-labels across all extensions:
+Re-read those two suites in `pkg/testsuites/standard_suites.go` before
+copying, in case their settings have changed. Register the `01` shard of
+`candidate`, `active`, and `stable` for each mode; add further shards only
+when runtime demands it (see [Shard Management](#shard-management)).
+
+Register `minimal` for each mode with the same settings, plus that mode's
+`stable-01` as its parent so `stable-01` includes it:
 
 ```go
-ext.AddGlobalSuite(e.Suite{
-    Name: "openshift/active-01",
-    Qualifiers: []string{
-        `labels.exists(l, l=="ACTIVE") && labels.exists(l, l=="SHARD-01")`,
-    },
-})
+ginkgo.TestSuite{
+    Name:                 "openshift/conformance/parallel/minimal",
+    Description:          templates.LongDesc(`...`),
+    Parents:              []string{"openshift/conformance/parallel/stable-01"},
+    Qualifiers:           []string{withStandardEarlyOrLateTests(ote.SuiteQualifier("openshift/conformance/parallel/minimal"))},
+    Parallelism:          30,
+    MaximumAllowedFlakes: 15,
+}
 ```
 
-### Spot-Check Suites
+Static suite qualifiers apply across all extension binaries, so tests from
+any repository can join any registered suite.
 
-Spot-check suites are for features that require uncommon or specialized
-cluster configurations (e.g., etcd scaling, realtime nodes, external OIDC,
-CNV-dependent features). These features cannot be tested in the standard
-conformance or active/stable jobs because the cluster setup is too
-specialized.
+**Result attribution.** Because a test's suite never appears in its name, the
+suite a run executed is reported as a JUnit property on the testsuite
+element — `openshift-tests:selected-suite`, carrying the full suite name
+(e.g. `openshift/conformance/parallel/active-02`, which already encodes the
+stage and shard). Sippy and Component Readiness attribute results from this
+property, so a test's result history is unaffected by promotion or shard
+rebalancing.
 
-Each spot-check suite has:
+**Validation** is CodeRabbit's job in PR review (membership consistency:
+exactly one lifecycle suite/shard per test, no lifecycle+dedicated overlap,
+`[Serial]` matches the suite's mode). Standard `[Early]`/`[Late]` tests are
+the exception (see below). There is no run-time validation. When editing
+suites by hand, self-check the same rules before opening the PR.
 
-- **A component owner**: A team responsible for the suite and its tests.
-  The owner is accountable for keeping the job passing.
-- **Dedicated CI job(s)**: With the specific cluster configuration the
-  feature requires.
-- **Reduced monitortest sensitivity**: Monitortests (origin tests that
-  observe cluster behavior during test runs and optionally generate failure
-  JUnit results) still run to gather debugging data, but their ability to
-  generate failure JUnits is disabled in most spot-check jobs. These
-  specialized configurations often trigger monitortest alerts that are
-  expected/acceptable for that configuration but would cause false failures.
-- **Component Readiness tracking**: A spot-check job flags in Component
-  Readiness if it has not passed within the last 30 days, ensuring coverage
-  doesn't silently lapse.
+### `[Early]` and `[Late]` Tests
 
-**Spot-check lifecycle:**
+A **standard** `[Early]`/`[Late]` test is one whose full name contains
+`[Early]` or `[Late]` and that is tagged `[Suite:openshift/conformance/parallel`
+— that is, it is not `[Serial]` and was not already tagged for another suite.
+The marker can come from the `It` text or from an enclosing
+`Describe`/`Context`, so check the full test name from `list` output, not
+just the `It` string.
 
-| Phase | Cadence | Purpose |
-|-------|---------|---------|
-| Development (pre-GA) | ~2x/day (minimum 14 runs/week) | Rapid signal during active feature development |
-| Graduated (1 release post-GA) | ~1x/month with retries | Ongoing verification that the feature still works |
+- **Never write `ote.Suites(...)` on a standard `[Early]`/`[Late]` test.**
+  Every lifecycle suite includes them through its qualifier
+  (`withStandardEarlyOrLateTests(...)`, as in the registration example
+  above), so they run in every lifecycle job. They are exempt from the
+  one-lifecycle-suite rule, and the agent skips them in candidate
+  assignment, seeding, and promotion.
+- **A `[Serial]` `[Early]`/`[Late]` test is an ordinary test.** It runs only
+  in serial conformance today; place it in a serial lifecycle suite like any
+  other.
+- **One already tagged for another suite** (for example `[Suite:upgrade]`) is
+  not conformance. Leave it alone.
 
-During development, the higher cadence ensures the minimum 14 runs in the
-past week needed for meaningful pass-rate analysis. After the feature GAs
-and has been stable for one release, the job promotes to a graduated
-spot-check: it runs roughly monthly but must pass (with a couple retries
-allowed for infrastructure flakes).
+## The Lifecycle Agent's Recurring Tasks
 
-**Existing origin suites that qualify as spot checks**: Several suites
-already defined in origin fit the spot-check pattern, including
-`openshift/etcd/scaling`, `openshift/etcd/recovery`,
-`openshift/etcd/certrotation`, `openshift/nodes/realtime`,
-`openshift/nodes/cnv`, `openshift/auth/external-oidc`, `openshift/two-node`,
-and `openshift/disruptive-longrunning`. These could be managed under the
-spot-check framework going forward.
+The agent is scheduled automation — expected to run as a chai scheduled
+task — that works from source. Every static OTE extension registers itself
+in origin, so origin holds the authoritative list of test-producing
+repositories. The agent starts from that list and walks each repository's
+test source to determine, per test, its current suites (`ote.Suites(...)`)
+and whether it is conformance-selected. On each run it:
 
-```go
-// Define a spot check suite for a feature requiring specialized config
-ext.AddSuite(e.Suite{
-    Name:    "openshift/spot-check/etcd-scaling",
-    Qualifiers: []string{
-        `labels.exists(l, l=="SPOT-CHECK-ETCD-SCALING")`,
-    },
-})
+1. Reads the list of registered OTE repositories from origin and walks each
+   repo's source to build the current test-to-suite picture.
+2. Opens PRs assigning a candidate shard to conformance-selected tests that
+   have none yet (daily or weekly; the other tasks can run less often).
+3. Opens promotion PRs for eligible tests, using pass-rate and age data from
+   Sippy and Component Readiness.
+4. Opens shard rebalancing PRs, registering new shards first if needed.
+5. Notifies owning teams about broken or stalled `candidate` tests, and
+   reports tests that first appear in a lifecycle suite other than
+   `candidate` without an approved override (dedicated suites are exempt).
 
-// Label the test inline for this spot check (at its definition):
-g.It("vertical scaling", g.Label("SPOT-CHECK-ETCD-SCALING"), func() { /* ... */ })
-```
+The agent never merges. Promotion and rebalancing PRs follow a
+**response-window policy**: the owning team has a defined number of days to
+respond, after which an architect or staff engineer may approve. Walking the
+registered repositories gives both the repository list and each test's source
+location, which the agent needs to edit the test in place.
 
-**Monitortest configuration for spot-check jobs**: monitortests (the
-invariant monitors that `openshift-tests run` runs alongside the e2e suite —
-disruption, alerts, pod restarts, etc.) still collect data on every run;
-what changes for a spot-check is that the sensitive monitortests are
-*flaked* instead of hard-failing, so intentional disruption stays visible in
-results but cannot fail the job. The control is the `--cluster-stability`
-flag on `openshift-tests run`:
+### Candidate Assignment
 
-```bash
-# Spot-check job: keep monitortest data, flake the sensitive monitors
-openshift-tests run <suite> --cluster-stability=SpotCheck ...
-```
+A test becomes a `candidate` only if it (a) is selected by **today's
+conformance qualifier** — the same positive membership rule the existing
+`openshift/conformance/parallel` / `.../serial` suites use — and (b) is not
+already placed in another registered suite. This deliberately uses the
+*current conformance selection*, not "any unclaimed test": a test that does
+not run as conformance today (for example a disabled, niche-job-only, or
+dedicated-suite test) is **not** swept into `candidate`. The agent writes
+`ote.Suites("openshift/conformance/<mode>/candidate-NN")` into the test's
+source; there is no run-time default. A new conformance test starts running
+in `candidate` once the agent adds its suite. Standard `[Early]`/`[Late]` tests
+are never assigned (see [`[Early]` and `[Late]` Tests](#early-and-late-tests)).
 
-`--cluster-stability` accepts `Stable` (default), `Disruptive`, or
-`SpotCheck`. The value selects which set of monitortests hard-fail vs. flake:
+### Promotion Criteria
 
-| Value | Monitortest behavior |
-|-------|----------------------|
-| `Stable` | Full monitortest set, all hard-fail (`HardFail`) |
-| `Disruptive` | Reduced set; sensitive monitors registered as flakes (`AsFlake`), critical invariants still hard-fail |
-| `SpotCheck` | Minimal curated set; sensitive monitors flaked; critical invariants still hard-fail |
+- **Measurement**: completed runs only. Aborted and infrastructure-failed
+  runs are excluded; flake attribution follows existing Sippy and Component
+  Readiness definitions. A minimum sample count applies before any promotion
+  (exact minimums are an open question, to be confirmed with TRT).
+- **`candidate` → `active`**: at least 3 weeks in `candidate` and a
+  `>= 95%` pass rate.
+- **`active` → `stable`**: a `>= 98%` pass rate, at least 2 OCP releases
+  since first appearance (from CI result history, **not** stored metadata),
+  and no per-variant regressions. "2 OCP releases" means two main-line
+  releases have gone GA after the test first appeared; releases without a
+  GA date, such as a parallel stream, do not count. A test added at any
+  point during 5.0 development becomes eligible during 5.2. Use Component Readiness's
+  per-variant analysis so a test that passes on one platform but fails on
+  another is not promoted. "No per-variant regressions" means no *open*
+  regression for the test in the current release's main Component
+  Readiness view (for example `5.1-main`), where the current release is the
+  oldest main-line release that has not yet gone GA. Closed ones do not
+  block. The main view already
+  limits itself to the `blocking`, `informing`, and `standard` job tiers plus
+  spot-check jobs, and leaves out other tiers such as `hidden` and the
+  `candidate` job tier (unrelated to the `candidate` suite). So every
+  open regression the view reports counts, and no per-regression tier check is
+  needed. Seeding uses the same definition.
+- **Renamed tests**: a renamed test keeps its history when ci-test-mapping
+  links its old and new names under the same test ID. Otherwise treat it as
+  a new test. This applies to promotion and to seeding.
+- **`stable` → `minimal`**: a human or the agent designates the test as
+  critical product functionality. A repeatable rule for this is an open
+  question.
 
-In all three modes, data collection (serializers, collectors, interval and
-timeline artifacts) always runs — only the fail-vs-flake decision changes.
+Every transition is a single edit to a single test. Sibling tests for the
+same feature are unaffected.
 
-The fail-vs-flake choice is **per-monitortest, hard-coded** in origin
-(`pkg/defaultmonitortests/types.go`, via the `HardFail` / `AsFlake`
-constants in `pkg/monitortestframework/types.go`). A flaked monitortest
-emits a synthetic passing JUnit alongside each failure (`JUnitsToFlakes`),
-which the CI aggregator treats as a flake rather than a failure.
+### Shard Management
 
-Prefer a suite that already declares its stability level over passing the
-flag: origin suites carry a `ClusterStabilityDuringTest` default in
-`pkg/testsuites/standard_suites.go` — e.g. `openshift/etcd/scaling` is
-`SpotCheck`, and `openshift/disruptive`, `openshift/etcd/recovery`,
-`openshift/etcd/certrotation` are `Disruptive`. In CI these are passed
-through `TEST_ARGS` (`openshift-tests run "${TEST_SUITE}" ${TEST_ARGS}`),
-e.g. `--cluster-stability=Disruptive` in `openshift/release` step configs.
+- **Assignment**: the agent writes the shard explicitly as part of the suite
+  name (`ote.Suites("openshift/conformance/parallel/active-02")`) and rebalances by rewriting it.
+  Target: every shard within 10% of mean runtime, using per-test runtimes
+  from `bigquery-ci-data:jobs-and-tests`. Every sharded suite (`candidate`, `active`, `stable`) starts
+  with a single `01` shard; the agent adds shards only when a suite's runtime
+  demands it, so suites that stay short (likely `active`) may never be
+  sharded further. `minimal` runs as part of `stable-01`, so count its
+  runtime toward `stable-01` when balancing.
+- **Registry ordering**: a shard exists only when **both** its static suite
+  in origin **and** its CI job in `openshift/release` have merged. The agent
+  never assigns a test to an unregistered shard; it registers new shards
+  first. The one exception is migration seeding during the transition (see
+  [Migration Seeding](#migration-seeding)). A configurable per-suite maximum bounds the number of shards; when
+  the maximum is reached and shards still exceed the runtime target, the
+  agent flags the suite for human attention.
 
-If a *specific* monitortest is still too noisy for a job, add
-`--disable-monitor=<name1>,<name2>` — but note this **removes** the
-monitortest entirely, so you lose its data (unlike flaking). Conversely
-`--monitor=<names>` is an allowlist that disables all others.
+## Operational Recipes
 
-> **Limitation.** There is no per-run flag to flake *all* monitortest
-> JUnits, and no per-run way to mark an arbitrary monitortest as flake-only.
-> If a spot-check job needs a monitortest flaked that `SpotCheck` /
-> `Disruptive` does not already flake, the only options are to
-> `--disable-monitor` it (losing its data) or to change its registration in
-> origin. `run-monitor` and `run-upgrade` hard-code `Stable` and do not
-> expose `--cluster-stability`.
+### Listing a Repo's Tests
 
-### Explicit Sharding
-
-We intentionally do not rely on the pre-existing auto-sharding mechanism.
-Auto-sharding does not work in constrained environments like vSphere where
-concurrent batches of jobs cannot be spun up. Instead, we use explicit
-shards (`active-01`, `stable-01`, `stable-02`, etc.) that can be scheduled
-at different times.
-
-Each shard is a separate suite with its own CI job. Tests are assigned to
-shards to keep job runtimes roughly balanced (within 10% of mean runtime).
-
-### Minimal Conformance Is Label-Driven
-
-Minimal conformance is not a hand-curated list of test names and is not
-something a test "falls into" by being in a particular suite. Membership is
-decided by a single label, and the `.../minimal` suites are defined purely
-by a `Qualifiers` CEL expression that filters on that label. This is exactly
-how `openshift/kubernetes` already defines its minimal suites — it filters
-on the upstream-kubernetes-defined `Conformance` label:
-
-```go
-// openshift/kubernetes — openshift-hack/cmd/k8s-tests-ext/k8s-tests.go
-kubeTestsExtension.AddSuite(e.Suite{
-    Name:    "kubernetes/conformance/parallel/minimal",
-    Parents: []string{"openshift/conformance/parallel/minimal"},
-    Qualifiers: []string{
-        `(!name.contains('[Serial]') && !labels.exists(l, l == '[Serial]')) && labels.exists(l, l == "Conformance")`,
-    },
-})
-kubeTestsExtension.AddSuite(e.Suite{
-    Name:    "kubernetes/conformance/serial/minimal",
-    Parents: []string{"openshift/conformance/serial/minimal"},
-    Qualifiers: []string{
-        `(name.contains('[Serial]') || labels.exists(l, l == '[Serial]')) && labels.exists(l, l == "Conformance")`,
-    },
-})
-```
-
-Upstream's `Conformance` is a **ginkgo label**, and OTE labels are built
-directly on top of ginkgo labels: when
-`BuildExtensionTestSpecsFromOpenShiftGinkgoSuite` walks the ginkgo tree it
-copies each spec's ginkgo labels verbatim into `spec.Labels`
-(`Labels: sets.New[string](spec.Labels()...)` in
-`openshift-tests-extension/pkg/ginkgo/util.go`). So `ginkgo.Label("Conformance")`
-on a test becomes the plain `Conformance` entry in `spec.Labels` — no
-bracketed name annotation involved.
-
-**Use the same `Conformance` label for downstream tests** (`openshift/origin`
-and OTE component repos). We have deliberately **avoided adding new bracketed
-name annotations** like `[Conformance]`; downstream repos apply the *same*
-plain `Conformance` label that upstream uses, and the `.../minimal` suites
-filter on it identically. "Add a test to minimal conformance" = give it the
-`Conformance` label:
-
-```go
-// downstream (origin / OTE component) — mark a test as minimal conformance
-// by applying the same ginkgo-style Conformance label upstream uses, inline
-// on the test's own node. The .../minimal suites then select it purely by
-// that label; the name is never annotated.
-g.It("core smoke test", g.Label("Conformance"), func() {
-    // ...
-})
-```
-
-In `openshift/origin` this is wired in `pkg/test/extensions/`: tests carry
-the `Conformance` label inline at their definition, and the `.../minimal`
-suites are registered by `addLifecycleSuites` in
-`pkg/test/extensions/suites.go` (via `AddGlobalSuite`), whose `Qualifiers`
-select on `labels.exists(l, l=="Conformance")`.
-
-Register the minimal suites so their `Qualifiers` filter on the label,
-splitting parallel vs. serial by checking `[Serial]` in **both** the name and
-the labels — a test can be serial via its name tag alone:
-
-```go
-ext.AddGlobalSuite(e.Suite{
-    Name: "openshift/conformance/parallel/minimal",
-    Qualifiers: []string{
-        `(!name.contains("[Serial]") && !labels.exists(l, l=="[Serial]")) && labels.exists(l, l=="Conformance")`,
-    },
-})
-ext.AddGlobalSuite(e.Suite{
-    Name: "openshift/conformance/serial/minimal",
-    Qualifiers: []string{
-        `(name.contains("[Serial]") || labels.exists(l, l=="[Serial]")) && labels.exists(l, l=="Conformance")`,
-    },
-})
-```
-
-> **What is decided vs. not.** The *mechanism* is settled: minimal
-> conformance is selected by the single plain `Conformance` label — the same
-> ginkgo-style label upstream kubernetes uses — filtered by the suite
-> `Qualifiers`, in every repo (o/k, origin, and OTE components alike). We do
-> **not** introduce a `[Conformance]` name annotation. What is **not yet
-> finalized is which tests belong in the `Conformance` bucket** downstream;
-> that set still has to be agreed on. **Always match `[Serial]` on name OR
-> label** — verified against origin, where serial tests are tagged in the
-> name and a label-only qualifier misroutes them into the parallel suite.
-
-Consequences of the label-driven model:
-
-- Adding a test to minimal conformance = applying the `Conformance` label.
-  Removing a test = removing the label. No suite-membership edits, no
-  `[Suite:...]` name tags.
-- `Conformance` is orthogonal to the lifecycle labels (`ACTIVE`, `STABLE`)
-  and to `SHARD-NN`. A test can be both `STABLE` and `Conformance`; being
-  `STABLE` does not add or remove the `Conformance` label on its own.
-- The label is the same everywhere: for `openshift/kubernetes` it already
-  exists (applied by upstream kubernetes); downstream you apply the *same*
-  `Conformance` label yourself. See
-  [Labeling Location by Repo](#labeling-location-by-repo).
-
-## Test Lifecycle
-
-The lifecycle flow is **informing → blocking → graduated**:
-
-| Phase | Suite | Pass Rate Threshold | Duration |
-|-------|-------|---------------------|----------|
-| New / Stabilizing | `active` with `Informing()` | Failures non-blocking | 2–3 sprints |
-| Blocking | `active` (remove `Informing()`) | >= 99% | Until GA + 1 release |
-| Graduated | `stable-NN` | >= 99.5% | Permanent |
-| Specialized | `spot-check/<feature>` | N/A (own job) | Own cadence |
-
-### 1. New Test (Informing)
-
-A new test starts with the `Informing()` lifecycle, allowing failures to be
-non-blocking for 2–3 sprints while stability is improved:
-
-```go
-import (
-    g "github.com/onsi/ginkgo/v2"
-    ote "github.com/openshift-eng/openshift-tests-extension/pkg/ginkgo"
-)
-
-var _ = g.Describe("[sig-network] My new feature test", func() {
-    g.It("should do the thing", ote.Informing(), func() {
-        // test implementation
-    })
-})
-```
-
-The test should be in `active-01` or `active-serial-01` at this point, via a
-feature suite whose `Parents` point at the active suite.
-
-### 2. Blocking (in Active)
-
-After 2–3 sprints, if the pass rate is >= 99%, the QSE engineer removes the
-`Informing()` decorator, making the test blocking. The test remains blocking
-in `active` until GA + 1 release.
-
-### 3. Graduated (Stable)
-
-After the feature GAs (typically one release after GA), and the test has a
-sustained very high pass rate (>= 99.5%), the QSE engineer promotes it to a
-`stable-NN` or `stable-serial-NN` shard by changing the feature suite's
-`Parents` from `openshift/active-*` to `openshift/stable-NN`.
-
-### 4. Spot Check (Specialized Configurations)
-
-Tests requiring uncommon cluster configurations go into a spot-check suite
-rather than the active/stable hierarchy. During development, the spot-check
-job runs ~2x/day for adequate signal. One release after GA, it graduates to
-~1x/month with retries, and Component Readiness flags it if no pass is
-recorded within 30 days.
-
-### 5. Conformance Candidates
-
-Minimal conformance is orthogonal to the informing → blocking → graduated
-lifecycle. A test is in minimal conformance because it carries the
-`Conformance` label, not because of its pass-rate phase. Only tests
-verifying the most fundamental cluster smoke-test functionality should
-carry the label; most tests should NOT. To make a test a conformance
-candidate, apply the plain `Conformance` label (the same label upstream
-kubernetes uses; downstream repos reuse it rather than inventing their own);
-to withdraw it, remove the label. See
-[Minimal Conformance Is Label-Driven](#minimal-conformance-is-label-driven).
-
-## Implementation Steps
-
-### Listing Tests and Their Metadata
-
-We always label tests **in their own repo**, so we only ever need to list
-the tests defined in the repo the skill is running against. This is a
-**local, offline operation — no cluster and no release payload are
-required.** Build the repo's test binary and run its own `list`.
+The agent works from source, but to verify names, audit membership, or
+confirm an edit, build the repo's test binary and run its own `list`. This is
+a **local, offline operation — no cluster and no release payload are
+required.**
 
 **origin** — build and use `openshift-tests`:
 
 ```bash
 make build
 ./openshift-tests list                        # origin's own compiled tests
-./openshift-tests list tests                   # same (bare `list` == `list tests`)
 ./openshift-tests list --suite <suite>        # tests in a specific suite
 ./openshift-tests list suites                 # suites known to origin
 ```
@@ -460,28 +348,15 @@ directly:
 # build the extension binary for your repo, then:
 ./<extension-binary> list                      # all tests as JSON (default -o json)
 ./<extension-binary> list -o names             # just test names
-./<extension-binary> list -o jsonl             # one spec per line
 ./<extension-binary> list tests --suite <suite>  # tests in one suite
 ./<extension-binary> list suites               # advertised suites
-./<extension-binary> list components           # advertised components
-./<extension-binary> info                      # extension metadata (component, suites, images)
 ```
-
-The `list` output is an `ExtensionTestSpec` per test: `name`, `labels`
-(this is where `ACTIVE`/`STABLE`/`SHARD-NN`/`Conformance` show up),
-`lifecycle` (`informing` | `blocking`), `source`, `environmentSelector`,
-and `tags`. Use `--component <name>` if the binary declares more than one.
-
-There is no `--extensions-path` flag. Listing does not need a *running*
-cluster, but note the caveat below.
 
 > **origin lists a complete set only with a parseable `KUBECONFIG`
 > (verified).** origin's `openshift-tests list` builds the Ginkgo tree, and a
 > few test packages read cluster config inside their container bodies at
-> tree-build time (e.g. `test/extended/router/`, two-node tests). `list`
-> itself runs fine with **no** kubeconfig (exit 0, most tests printed), but
-> those tests fail to register and are **silently omitted** — a real,
-> reproducible gap (measured ~17 fewer specs). A **fake kubeconfig** makes
+> tree-build time. `list` runs fine with **no** kubeconfig, but those tests
+> fail to register and are **silently omitted**. A **fake kubeconfig** makes
 > them register; the cluster is never contacted:
 > ```bash
 > cat > /tmp/fake-kubeconfig <<'EOF'
@@ -494,404 +369,276 @@ cluster, but note the caveat below.
 > EOF
 > KUBECONFIG=/tmp/fake-kubeconfig ./openshift-tests list tests -o names
 > ```
-> So always list with the fake kubeconfig for a complete enumeration.
-> (Note: piping `list` to `head`/`grep -m` closes the pipe early and prints a
-> `FatalErr` goroutine trace on SIGPIPE — that is a broken-pipe artifact, not
-> a kubeconfig error; redirect to a file if it's noisy.) Component OTE
-> binaries built with the framework directly do not have this tree-build
-> dependency and list completely with no kubeconfig at all.
+> Component OTE binaries built with the framework directly do not have this
+> tree-build dependency and list completely with no kubeconfig at all.
 
-> **Out of scope for this skill (needs a cluster/payload):**
-> `openshift-tests list extensions` makes origin reach *across* repos into
-> the external extension binaries bundled in a release payload — a
-> whole-payload view that requires cluster access (or
-> `RELEASE_IMAGE_LATEST` / `EXTENSIONS_PAYLOAD_OVERRIDE`, and
-> `EXTENSION_BINARY_OVERRIDE_*` to substitute a local binary). Since we
-> label each test from its own source repo, we never need this — list the
-> single repo's tests with its own binary as shown above.
+> **A build from a fork's checkout path lists zero origin tests.**
+> `openshift-tests` drops vendored Kubernetes tests by keeping only specs
+> whose code location contains `github.com/openshift/origin/`
+> (`pkg/test/extensions/binary.go`). Code locations are file paths, so a
+> binary built from, say, `~/go/src/github.com/<you>/origin` matches nothing:
+> `list` reports `0 test specs remain, after filtering out k8s` and prints an
+> empty list, with no error. Build with `GOFLAGS=-trimpath make build`, which
+> records paths as `github.com/openshift/origin/...`, or build from a
+> checkout under `github.com/openshift/origin`.
 
-### Labeling Tests for Suite Membership
-
-Use OTE labels for suite membership, not `[Suite:...]` tags in test names.
-Apply the labels **inline on the Ginkgo node**, at the test's definition; OTE
-copies them into `spec.Labels` at build time:
+**Lightweight check without building `openshift-tests`.** Building the full
+binary is slow and CPU-heavy. To confirm membership after editing one area,
+build only that package's Ginkgo tree and apply the real suite qualifiers.
+Save this as `/tmp/suiteverify/main.go`, set the blank import to the package
+you changed, and run it from the repository root:
 
 ```go
-// test/extended/networking/my_feature.go — an active test, shard 1
-g.It("my feature works", g.Label("ACTIVE", "SHARD-01"), func() { /* ... */ })
+package main
 
-// test/extended/auth/ldap.go — a stable test, shard 1
-g.It("LDAP login succeeds", g.Label("STABLE", "SHARD-01"), func() { /* ... */ })
-```
+import (
+	"fmt"
 
-Then define suites that filter on these labels:
+	ote "github.com/openshift-eng/openshift-tests-extension/pkg/ginkgo"
 
-```go
-ext.AddSuite(e.Suite{
-    Name:       "openshift/active-01",
-    Qualifiers: []string{`labels.exists(l, l=="ACTIVE") && labels.exists(l, l=="SHARD-01")`},
-})
+	_ "github.com/openshift/origin/test/extended/etcd" // the package you changed
+)
 
-ext.AddSuite(e.Suite{
-    Name:       "openshift/stable-01",
-    Qualifiers: []string{`labels.exists(l, l=="STABLE") && labels.exists(l, l=="SHARD-01")`},
-})
-```
-
-**Where to put the labels depends on the repo** — see
-[Labeling Location by Repo](#labeling-location-by-repo).
-
-### Querying Test Stability from Sippy
-
-Use CI plugin skills to get pass rate data for promotion decisions:
-
-```bash
-# Query test pass rates for a specific test
-/ci:ask-sippy "What is the pass rate for test '[sig-network] Services should serve endpoints on same port and different protocols' over the last 30 days in 4.19?"
-
-# Query job runtimes for shard rebalancing
-/ci:ask-sippy "What is the average runtime for job periodic-ci-openshift-release-master-nightly-4.19-e2e-aws-ovn-stable-01 over the last 14 days?"
-
-# Get test run details
-/ci:fetch-test-runs --test-name "<test name>" --release "4.19"
-```
-
-### Initializing Labels for an Existing Repo
-
-When a repo adopts the new suite model for the first time, its existing
-tests have no `ACTIVE`/`STABLE` labels. This one-time bootstrap classifies
-the existing conformance tests by their historical stability: tests that are
-already reliably passing are seeded as **stable**, and everything else
-(lower pass rate) is seeded as **active** so it gets a stabilization window
-before it can graduate.
-
-This uses the same Sippy queries and threshold comparisons as ongoing
-promotion — it just runs across the whole existing conformance set at once.
-
-**Procedure:**
-
-1. **Enumerate the existing conformance tests** to be classified. On origin
-   the classic `openshift/conformance/*` suites are **not** queryable via
-   `list --suite` (that returns "no such suite" — it only knows OTE-registered
-   suites). Current membership lives in the legacy `[Suite:...]` name tag, so
-   filter `list tests -o names` on it (see the origin `KUBECONFIG` caveat in
-   [Listing Tests](#listing-tests-and-their-metadata)):
-   ```bash
-   KUBECONFIG=/tmp/fake-kubeconfig ./openshift-tests list tests -o names \
-     | grep 'Suite:openshift/conformance/parallel' \
-     | sed 's/ \[Suite:[^]]*\]//' > /tmp/parallel-tests.txt
-   KUBECONFIG=/tmp/fake-kubeconfig ./openshift-tests list tests -o names \
-     | grep 'Suite:openshift/conformance/serial' \
-     | sed 's/ \[Suite:[^]]*\]//' > /tmp/serial-tests.txt
-   ```
-   **Always take names from `list` output, never from memory** — a fabricated
-   or slightly-off name silently matches zero specs (`NameContains` finds
-   nothing), so the label is never applied and no error is raised.
-
-2. **Pull historical stability for each test** from Sippy over a sustained
-   window (recommend the last 30 days on the current release, and confirm the
-   test has enough runs — e.g. >= 14 — to be meaningful). Use `ci:ask-sippy`
-   / `ci:fetch-test-runs`. Record pass rate, run count, and flake count.
-
-3. **Classify by pass rate** against the lifecycle thresholds:
-
-   | Historical pass rate (30d, sufficient runs) | Initial label | Rationale |
-   |---------------------------------------------|---------------|-----------|
-   | >= 99.5% | `STABLE` + `SHARD-01` | Already meets the graduated bar; seed directly into a stable shard, blocking |
-   | < 99.5% (this is "the rest" of conformance) | `ACTIVE` + `SHARD-01` + `Informing()` | Not yet stable; start in active AND informing so failures don't block during the stabilization window |
-   | Insufficient runs / no data | `ACTIVE` + `SHARD-01` + `Informing()` | Not enough signal to trust; treat as new/stabilizing |
-
-   The intent stated for this bootstrap: **mark the high-passing conformance
-   tests as `stable` (blocking), and mark every not-yet-stable test as both
-   `active` and `informing` initially.**
-
-   **`Informing` is applied at initialization, not derived from `ACTIVE`.**
-   Informing (does the failure block?) and lifecycle (`ACTIVE`/`STABLE`) are
-   orthogonal axes. At bootstrap, every not-yet-stable test is labeled both
-   `ACTIVE` and `Informing`; graduation to blocking is a later, deliberate
-   inline edit that **removes `Informing` while keeping `ACTIVE`** (the
-   "blocking, proven in active, not yet stable" state — see the
-   [lifecycle flow](#lifecycle-flow-informing--blocking--graduated)). Because
-   informing is its own inline signal, a rebuild never re-derives or clobbers
-   it. Never compute informing from the `ACTIVE` label in framework code — that
-   makes the ACTIVE-but-blocking state unreachable and silently un-graduates
-   tests on every build.
-
-4. **Assign shards — seed everything into `SHARD-01` only.** At initialization,
-   put every stable test in `SHARD-01` and every active test in `SHARD-01`
-   (stable and active are independent shard namespaces, so each has its own
-   single starting shard). **Do not invent `SHARD-02`+ during initialization.**
-
-   Sharding is a **runtime-packing** decision, not a stability decision — a
-   shard exists to cap one CI job's wall-clock, so a second shard is only
-   justified once the *full* labeled population and *real per-test runtimes*
-   show `SHARD-01`'s projected runtime exceeds the target budget. Neither is
-   known at bootstrap (you have the classified set, not measured runtimes), and
-   abundant pass-rate data justifies `STABLE`, never an extra shard. Introduce
-   `SHARD-02`+ later, deliberately, via the
-   [Rebalancing Shards](#rebalancing-shards) workflow using per-test runtime
-   from Sippy — not here.
-
-5. **Emit the labels** in the repo's chosen labeling location
-   (see [Labeling Location by Repo](#labeling-location-by-repo)):
-   - **`openshift/origin`** (and OTE component repos): apply the lifecycle
-     labels **inline at each test's definition** as plain Ginkgo labels on
-     the `g.It`/`g.Describe` node. A stable test gets
-     `g.It("node-logs", g.Label("STABLE", "SHARD-01"), func(){ … })`; a
-     not-yet-stable test gets **both** the active label and informing, e.g.
-     `g.It("node-logs", g.Label("ACTIVE", "SHARD-01"), ote.Informing(), func(){ … })`.
-     OTE copies the labels into `spec.Labels` at build time. Do **not** collect
-     them in a centralized name-matched map and do **not** add a separate
-     labeling function; the label lives with the test.
-
-     **Older-OTE fallback (no `Informing()` decorator).** Some component repos
-     pin an OTE version where `spec.Lifecycle` is a plain field and there is no
-     `ote.Informing()` / `spec.Informing()` decorator to call on a Ginkgo node.
-     There, signal informing with an inline **`Informing` label** and translate
-     it once in `main.go` — keeping informing per-test and explicit:
-
-     ```go
-     g.It("...", g.Label("ACTIVE", "SHARD-01", "Informing"), func(){ … })
-
-     // main.go, after building specs, before AddSpecs:
-     specs.Walk(func(spec *et.ExtensionTestSpec) {
-         if spec.Labels.Has("Informing") {
-             spec.Lifecycle = et.LifecycleInforming
-         }
-     })
-     ```
-
-     Walk on the **`Informing`** label, never on `ACTIVE` — deriving informing
-     from `ACTIVE` makes the graduated-to-blocking-but-not-yet-stable state
-     unreachable and re-marks tests informing on every build.
-   - For `openshift/kubernetes`: add the assignments to the single
-     centralized labeling file (see below), NOT inline in upstream tests
-     (inline edits conflict on every rebase).
-
-   Register the label-driven suites (`openshift/active-01`, `stable-01`,
-   `stable-serial-01`, …) once with `AddGlobalSuite` (framework wiring, not
-   per-test), filtering on the labels. Split parallel vs. serial by matching
-   `[Serial]` on **name OR label**
-   (see [Minimal Conformance Is Label-Driven](#minimal-conformance-is-label-driven)).
-
-6. **Apply the `Conformance` label to the agreed minimal-conformance set**:
-   add the plain `Conformance` label (the same ginkgo-style label upstream
-   uses — never a `[Conformance]` name annotation) inline on the `g.It` node
-   of each test that belongs in minimal conformance, alongside its
-   `STABLE`/`ACTIVE` + `SHARD-NN` labels. This is what
-   puts them in `openshift/conformance/*/minimal` — membership is label-driven
-   (see [Minimal Conformance Is Label-Driven](#minimal-conformance-is-label-driven)).
-   The `Conformance` label is independent of `ACTIVE`/`STABLE`: labeling a
-   test `STABLE` does not add or remove `Conformance`.
-
-   > The *mechanism* (label-driven minimal conformance via the shared
-   > `Conformance` label) is decided; **which tests** get the label
-   > downstream is not yet finalized. Until that set is agreed, seed a small
-   > placeholder subset and flag it for review rather than guessing the full
-   > list.
-
-7. **Validate**: rebuild, list each new suite, and confirm the counts and
-   membership look right before opening the PR. The new suites ARE
-   OTE-registered, so `list tests --suite` works for them (unlike the classic
-   suites in step 1):
-   ```bash
-   make build WHAT=cmd/openshift-tests
-   K=/tmp/fake-kubeconfig   # origin only; see Listing Tests caveat
-   KUBECONFIG=$K ./openshift-tests list tests --suite openshift/stable-01 -o names
-   KUBECONFIG=$K ./openshift-tests list tests --suite openshift/active-01 -o names
-   KUBECONFIG=$K ./openshift-tests list tests --suite openshift/active-serial-01 -o names
-   ```
-   Spot-check that serial tests landed in the `*-serial-*` suites, not the
-   parallel ones — a label-only `[Serial]` qualifier misroutes tests whose
-   serial marker is only in the name.
-
-> Note: this is a *bulk, one-time* operation per repo. It is deliberately
-> conservative — when in doubt (low data, borderline pass rate), classify a
-> test as `active` rather than `stable`, because active provides a review gate
-> before the test can become a permanent graduated test.
-
-### Promoting Tests Between Suites
-
-When promoting a test from `active` to `stable`:
-
-1. **Check stability**: Query Sippy for the test's pass rate over the last
-   30 days. Require >= 99.5%.
-2. **Check age**: The feature should be GA for at least one release.
-3. **Update labels**: Replace `ACTIVE` label with `STABLE` and assign a
-   `SHARD-NN` (or change the feature suite's `Parents` from `active-*` to
-   `stable-NN`).
-4. **Choose shard**: Pick the shard with the lowest total runtime to keep
-   jobs balanced.
-
-### Rebalancing Shards
-
-When shard runtimes diverge significantly:
-
-1. **Gather runtime data**: Query Sippy for average job runtime of each shard.
-2. **Gather per-test runtimes**: Get runtime for each test in the overloaded
-   shard.
-3. **Calculate moves**: Identify tests to move from the heaviest shard to the
-   lightest.
-4. **Update shard labels**: Change `SHARD-NN` labels on the tests being moved.
-5. **Target balance**: Aim for all shards within 10% of mean runtime.
-
-When all existing shards are full (runtimes too long even after
-rebalancing), create a new shard:
-
-1. Define a new suite `openshift/stable-NN+1`
-2. Create a corresponding CI job
-3. Move tests from overloaded shards into the new shard
-
-### Migrating Tests Out of Conformance
-
-Because minimal conformance is label-driven, migrating a test out of
-conformance means **removing its `Conformance` label** — the test then
-leaves `openshift/conformance/*/minimal` automatically. Its lifecycle labels
-(`ACTIVE`/`STABLE` + `SHARD-NN`) keep it running in the active/stable
-hierarchy; you are only removing the conformance designation, not the test.
-
-1. List the current members of minimal conformance:
-   ```bash
-   ./openshift-tests list --suite openshift/conformance/parallel/minimal
-   ```
-2. For each test, check if it's truly a core smoke test or if it tests a
-   specific feature.
-3. For a feature-specific test, **remove the `Conformance` label** — delete
-   it from the `g.Label(...)` list on the test's own node (in o/k, remove the
-   test's entry from the centralized labeling file). Ensure it still carries
-   an `ACTIVE` or `STABLE` label so it continues to run in a feature/lifecycle
-   suite.
-4. Rebuild and confirm the test no longer appears in
-   `openshift/conformance/*/minimal` but still appears in its lifecycle suite.
-5. Verify the test still runs in at least one CI job after the change.
-
-## Labeling Location by Repo
-
-Where OTE labels are applied differs by repository. For every repo that owns
-its test source, the rule is: apply the lifecycle labels **inline at the test
-definition itself** — on the Ginkgo node (`g.It`/`g.Describe`) via
-`g.Label(...)` — so the label lives where the test is defined. `openshift/kubernetes`
-is the one exception (it rebases from upstream and must not touch upstream
-sources), covered below.
-
-### `openshift/origin` and Component Repos: Label Inline at the Test Definition
-
-Add the lifecycle labels as plain Ginkgo labels on the test's own node. OTE
-copies a spec's Ginkgo labels verbatim into `spec.Labels` at build time
-(`BuildExtensionTestSpecsFromOpenShiftGinkgoSuite`), so a label placed on the
-`g.It` becomes an OTE label with no name annotation:
-
-```go
-// origin — test/extended/authentication/front_proxy.go
-// Lifecycle labels live at the definition: Conformance (minimal conformance),
-// STABLE + SHARD-01 (stable-01 suite). Plain ginkgo labels, no name change.
-g.It("should succeed", g.Label("Conformance", "STABLE", "SHARD-01"), func() {
-    // ...
-})
-
-// origin — test/extended/cli/admin.go — an active (non-conformance) test
-g.It("node-logs", g.Label("ACTIVE", "SHARD-01"), func() {
-    // ...
-})
-```
-
-Do **not** collect these in a centralized name-matched map and do **not**
-introduce a separate labeling function — the label belongs next to the test.
-(The existing `pkg/test/extensions/labels.go` `addLabelsToSpecs` map remains
-for the legacy bracketed tags like `[Serial]` it already manages; new
-lifecycle labels go inline instead.)
-
-The suite *registration* is still framework wiring, not per-test: register
-the label-driven lifecycle suites once via `AddGlobalSuite` (in origin,
-`addLifecycleSuites` in `pkg/test/extensions/suites.go`, called from
-`InitializeOpenShiftTestsExtensionFramework` in `binary.go`). Their
-`Qualifiers` — including the `.../minimal` suites' `labels.exists(l,
-l=="Conformance")` — select on the labels the tests carry inline.
-
-### `openshift/kubernetes`: One Centralized Labeling File
-
-`openshift/kubernetes` periodically **rebases from upstream kubernetes**.
-Labeling upstream test definitions inline would create a merge conflict on
-every rebase. Therefore, for o/k, **do NOT label tests inline**. Instead,
-apply ALL OpenShift-specific test labels in a single dedicated file that
-lives in OpenShift carry code (never touched by upstream), matching tests by
-name.
-
-**Location (recommended):**
-`openshift-hack/cmd/k8s-tests-ext/labels.go` — specifically its
-`addLabelsToSpecs(specs et.ExtensionTestSpecs)` function.
-
-This is the modern, OTE-native successor to the old
-`openshift-hack/e2e/annotate/rules.go` mechanism (which appended
-`[Suite:...]` / `[Serial]` / `[Disabled:...]` tags by name). That `annotate`
-package has been **removed** from o/k `master`; name-based labeling now lives
-in the `openshift-hack/cmd/k8s-tests-ext/` OTE extension. o/k is already
-wired into OTE and already uses the enhancement's suite names — its
-`AddSuite` calls in `k8s-tests.go` define e.g.
-`kubernetes/conformance/parallel/minimal` with
-`Parents: []string{"openshift/conformance/parallel/minimal"}`.
-
-**Mechanism.** `labels.go` holds a `map[string][]string` of label → list of
-test-name substrings, and applies each with OTE `Select`/`SelectAny` +
-`AddLabel`. To add `ACTIVE` / `STABLE` / `SHARD-NN`, extend this map (or add
-a parallel map in the same file):
-
-```go
-// openshift-hack/cmd/k8s-tests-ext/labels.go
-func addLabelsToSpecs(specs et.ExtensionTestSpecs) {
-    var namesByLabel = map[string][]string{
-        // ...existing entries ([Serial], [sig-node], [DedicatedJob], ...)...
-        "STABLE":   { "[sig-network] Services should serve endpoints", /* ... */ },
-        "SHARD-01": { "[sig-network] Services should serve endpoints", /* ... */ },
-        "ACTIVE":   { "[sig-storage] some lower-pass-rate test", /* ... */ },
-    }
-    for label, names := range namesByLabel {
-        var selectFunctions []et.SelectFunction
-        for _, name := range names {
-            selectFunctions = append(selectFunctions, et.NameContains(name))
-        }
-        specs.SelectAny(selectFunctions).AddLabel(label)
-    }
+func main() {
+	specs, err := ote.BuildExtensionTestSpecsFromOpenShiftGinkgoSuite()
+	if err != nil {
+		panic(err)
+	}
+	for _, s := range specs {
+		fmt.Printf("%s\n    suites=%v\n", s.Name, ote.GetSuites(s.Labels.UnsortedList()))
+	}
+	for _, name := range []string{
+		"openshift/conformance/parallel/stable-01", // the suites you assigned
+		"openshift/conformance/serial/stable-01",
+	} {
+		selected, err := specs.Filter([]string{ote.SuiteQualifier(name)})
+		if err != nil {
+			panic(err)
+		}
+		fmt.Printf("%s: %d tests\n", name, len(selected))
+	}
 }
 ```
 
-The corresponding suite `Qualifiers` (CEL) go in the `AddSuite` calls in
-`openshift-hack/cmd/k8s-tests-ext/k8s-tests.go`, e.g.
-`labels.exists(l, l=="STABLE") && labels.exists(l, l=="SHARD-01")`.
+```bash
+KUBECONFIG=/tmp/fake-kubeconfig go run /tmp/suiteverify/main.go
+```
 
-**Minimal conformance in o/k is already label-driven** via the upstream
-`Conformance` label — the `kubernetes/conformance/*/minimal` suites in
-`k8s-tests.go` already filter on `labels.exists(l, l == "Conformance")`, so
-you do NOT re-label upstream conformance tests. This is the reference model
-the downstream repos mirror with their own `Conformance` label (see
-[Minimal Conformance Is Label-Driven](#minimal-conformance-is-label-driven)).
-The only reason to touch conformance membership from `labels.go` is for
-OpenShift-carry tests that are not upstream but should still be minimal
-conformance — apply `Conformance` to those in the same map.
+It prints each test's decoded suites and how many tests each suite's
+qualifier selects. It does not go through the code-location filter, so the
+checkout path does not matter.
 
-**Why this is rebase-safe:**
+Two limits. The names it prints lack the `[Suite:...]` tag that origin
+appends after filtering, and for the same reason the counts leave out the
+standard `[Early]`/`[Late]` tests: the `withStandardEarlyOrLateTests` wrapper
+finds them by that tag. Real suite sizes are larger by those tests.
 
-- The whole `openshift-hack/` tree is OpenShift carry code — upstream
-  kubernetes has no such directory, so upstream commits never touch it and
-  cannot conflict.
-- Labeling is done out-of-band by test-name matching at extension-build time
-  (`addLabelsToSpecs(specs)` runs on already-built specs). The upstream
-  Ginkgo definitions under `test/e2e/...` are never edited, so upstream churn
-  there cannot conflict with the labels.
+**Suite labels appear encoded in `list` output.** Ginkgo labels cannot
+contain `/`, so `ote.Suites` stores `openshift/conformance/parallel/stable-05`
+as the label `suite:openshift.conformance.parallel.stable-05`. When auditing
+membership from JSON `labels`, search for the encoded form, or decode by
+replacing `.` with `/` in the value after `suite:` (which is exactly what
+`ote.GetSuites` does). Searching for the slash form finds nothing. In source
+files the plain slash form appears, since that is what authors pass to
+`ote.Suites(...)`.
 
-**Related files in the same package** (keep concerns separated — put pure
-label mapping in `labels.go`):
+**Always take test names from `list` output or the source file, never from
+memory** — a fabricated or slightly-off name silently matches zero specs,
+so the edit is never applied and no error is raised.
 
-- `k8s-tests.go` — extension `main()`, `NewExtension`, `AddSuite` (suite
-  definitions + CEL `Qualifiers`), `BuildExtensionTestSpecsFrom...`, `AddSpecs`
-- `disabled_tests.go` — `filterOutDisabledSpecs()` (name-matched removal)
-- `environment_selectors.go` — `addEnvironmentSelectors()` (skips conditioned
-  on platform/topology/network/feature-gate)
-- `openshift-hack/e2e/include.go` — pulls upstream e2e packages into the binary
+### Determining Conformance Selection
+
+Candidate assignment is scoped to today's conformance qualifier. During the
+transition, current conformance membership is still encoded in the legacy
+`[Suite:openshift/conformance/...]` name tags, so on origin:
+
+```bash
+KUBECONFIG=/tmp/fake-kubeconfig ./openshift-tests list tests -o names \
+  | grep 'Suite:openshift/conformance/parallel' \
+  | grep -vE '\[(Early|Late)\]' \
+  | sed 's/ \[Suite:[^]]*\]//' > /tmp/parallel-tests.txt
+KUBECONFIG=/tmp/fake-kubeconfig ./openshift-tests list tests -o names \
+  | grep 'Suite:openshift/conformance/serial' \
+  | sed 's/ \[Suite:[^]]*\]//' > /tmp/serial-tests.txt
+```
+
+A test in this set (and not already carrying `ote.Suites(...)`) is a
+candidate-assignment target. The parallel list drops `[Early]`/`[Late]` tests,
+because standard ones carry no lifecycle suite. `[Serial]` `[Early]`/`[Late]`
+tests stay in the serial list as ordinary tests.
+
+**Without a full build**, apply the rule origin uses to add those tags
+(`appendSuiteNames` in `pkg/test/extensions/suites.go`) to each test's full
+name. A test is conformance unless:
+
+- its name already has a `[Suite:...]` tag (it belongs to that suite), or
+- its name contains any marker in `ExcludedTests`
+  (`pkg/test/extensions/excluded.go`; currently `[Disabled:`, `[Disruptive]`,
+  `[Skipped]`, `[Slow]`, `[Flaky]`, and `[Local]`), or
+- its name starts with `External Storage`.
+
+`[Serial]` in the name (or as a label) makes it serial, otherwise parallel.
+Re-read both files before applying the rule, in case they have changed.
+
+### Querying Sippy for Promotion Decisions
+
+Use these skills; each one documents its own script and output fields.
+
+- **Pass rate and run counts:** `ci:fetch-test-report`. The test name is a
+  positional argument:
+
+  ```bash
+  python3 plugins/ci/skills/fetch-test-report/fetch_test_report.py \
+    "<test name>" --release 5.1 --format json
+  ```
+
+- **Per-variant results** (`active` → `stable` requires no per-variant
+  regressions): the same script with `--no-collapse`, which returns one row
+  per variant combination.
+- **Component Readiness regressions for a test:** `teams:list-regressions`
+  with `--view <release>-main --test-name "<test name>"` (for example
+  `--view 5.1-main`). Its default filter for suspected infrastructure
+  regressions only drops regressions that are already closed, so it never
+  hides an open one; leave it on.
+- **First appearance** (the `active` → `stable` age requirement and the
+  recently-added rule): no API returns it directly. Use
+  `bigquery-ci-data:jobs-and-tests` to find the earliest date the test
+  appears in junit results, querying across all releases, and compare it
+  with main-line GA dates from `teams:get-release-dates`. Don't derive it
+  from `ci:fetch-test-report` per release: that report only covers recent
+  days, so older releases look empty.
+- **Per-test durations** (shard rebalancing): `bigquery-ci-data:jobs-and-tests`,
+  which queries junit `duration_ms` in BigQuery.
+- **Failure details for a specific test:** `ci:fetch-test-runs`.
+
+Confirm the test has enough completed runs (minimum sample count) before
+evaluating any pass-rate threshold — one passing run weeks ago does not
+qualify.
+
+If the Python scripts fail with `CERTIFICATE_VERIFY_FAILED` (common with the
+python.org build on macOS), set `SSL_CERT_FILE=/etc/ssl/cert.pem` and rerun.
+
+### Opening PRs
+
+- One PR per logical change (a promotion, a shard rebalance, a batch of
+  candidate assignments for one repo).
+- Never merge. The owning team has a defined response window; after it
+  expires an architect or staff engineer may approve.
+- Promotion out of `candidate` must remove `Informing()` in the same PR.
+- A rebalance that needs a new shard must register it first (origin static
+  suite + `openshift/release` job) before any test references it.
+
+## Dedicated Suites
+
+Some tests must run only in their own job, because their setup reconfigures
+the shared cluster or they need an uncommon configuration (etcd scaling,
+realtime nodes, external OIDC). They simply declare that suite:
+
+```go
+g.It("should scale etcd from three to five members [Serial]", ote.Suites("openshift/etcd/scaling"), func() { ... })
+```
+
+A test in a dedicated suite is not in the lifecycle suites, and the agent
+does not manage it. The owning team chooses the job's cadence and tier;
+Component Readiness monitors it like any other job. Jobs that run too rarely
+for normal regression analysis (roughly less than daily) are marked as
+**spot-check** in the Sippy variant registry by developers — spot-check is a
+frequency trait of a *job*, not a suite category.
+
+Dedicated jobs that intentionally disrupt the cluster typically pass
+`--cluster-stability=Disruptive` or `SpotCheck` via `TEST_ARGS` so sensitive
+monitortests flake instead of failing the job (origin suites can also carry a
+`ClusterStabilityDuringTest` default in `pkg/testsuites/standard_suites.go`).
+`--cluster-stability` accepts `Stable` (default), `Disruptive`, or
+`SpotCheck`; data collection always runs, only the fail-vs-flake decision
+changes. `--disable-monitor=<names>` removes a monitortest entirely (losing
+its data); `--monitor=<names>` is an allowlist.
+
+**Existing dedicated suites are left alone.** Suites that select tests by
+their own `[Suite:...]` name strings (for example `openshift/etcd/scaling`)
+keep doing so: their name strings are not deprecated, and the agent does not
+convert them to `ote.Suites`. Their owning teams may move them at any time.
+New dedicated suites use `ote.Suites`.
+
+## Upstream Kubernetes Tests
+
+In-tree Kubernetes e2e tests, run through the `k8s-tests-ext` extension in
+`openshift/kubernetes`, are the only large test set whose source we do not
+edit (o/k rebases from upstream; inline edits would conflict on every
+rebase). Every other extension binary is OpenShift-authored and declares
+suites inline. For upstream tests, `k8s-tests-ext` assigns suites centrally
+from a **rules table** instead of inline:
+
+- Tests carrying the upstream `[Conformance]` label are already in
+  `minimal`, with no rules-table entry: `k8s-tests-ext` registers
+  `kubernetes/conformance/{parallel,serial}/minimal`, which select them and
+  declare `openshift/conformance/{parallel,serial}/minimal` as their parents.
+  This graft into `minimal` is reserved for upstream tests; downstream tests
+  join `minimal` only through `ote.Suites`.
+- Others are placed by history (see [Migration Seeding](#migration-seeding))
+  and then follow the normal lifecycle — promotions for o/k tests are edits
+  to the rules table, not to test source.
+
+The rules table lives in OpenShift carry code (`openshift-hack/` — upstream
+kubernetes has no such directory, so upstream commits never conflict),
+matching tests by name and assigning their suite, the successor to the old
+name-matched labeling approach in `openshift-hack/cmd/k8s-tests-ext/`.
+
+## Migration Seeding
+
+When a repo adopts the model, existing tests are **seeded from history**
+instead of restarting everyone in `candidate`:
+
+- Tests marked `Informing()` today go to `candidate`.
+- Recently-added tests go to `candidate` as well: they have not yet proven
+  themselves. A test is recently added if it first appeared during the
+  current release's development, that is, after the most recent GA.
+- Tests that meet the `stable` bar historically — a `>= 98%` pass rate, at
+  least 2 OCP releases since first appearance, and no per-variant
+  regressions — go to `stable`. Today's gating conformance tests are
+  expected to be most of them, but gating today does not qualify a test on
+  its own.
+- Upstream `[Conformance]` tests are already in `minimal` through
+  `k8s-tests-ext` and need no seeding. Downstream tests are designated core
+  afterward, case by case.
+- Standard `[Early]`/`[Late]` tests are not seeded; every lifecycle suite
+  includes them (see [`[Early]` and `[Late]` Tests](#early-and-late-tests)).
+- Everything else goes to `active`.
+
+Procedure (one-time, per repo):
+
+1. Enumerate the repo's conformance tests (see
+   [Determining Conformance Selection](#determining-conformance-selection)).
+2. Pull historical stability for each test from Sippy (pass rate, run count,
+   first appearance, per-variant results) over a sustained window.
+3. Classify against the rules above. When in doubt (low data, borderline
+   pass rate), classify as `candidate`/`active` rather than `stable` — the
+   review gate comes before permanent graduation.
+4. Write `ote.Suites(...)` inline at each test's definition (o/k: rules
+   table). Seed everything into the `01` shard of its suite; do not invent
+   `02`+ during seeding — splitting is a later, runtime-driven rebalance.
+5. Confirm counts and membership before opening the PR, using the
+   lightweight check in [Listing a Repo's Tests](#listing-a-repos-tests) or a
+   full `openshift-tests` build.
+
+**Seeding must complete before the agent begins assigning candidate shards**
+in that repo — otherwise a mature test not yet seeded would be assigned
+`candidate` and start over.
+
+**Seeding may run before the release jobs exist.** While the old suites still
+run, they select every conformance test by its `[Suite:...]` name tag, so
+seeding cannot remove a test from any run. Seeding may therefore reference
+shards whose static suite is registered in origin before their
+`openshift/release` jobs exist. The registry rule applies without exception
+to rebalancing, to new shards, and to everything after the old suites are
+removed.
 
 ## Test Requirements Checklist
 
-Before assigning a test to any suite, verify:
+Applies to **new** tests, before the agent first assigns them a suite.
+Existing tests are seeded by history alone (see
+[Migration Seeding](#migration-seeding)); long-running existing tests are
+handled by shard balancing, not kept out of `stable`. Verify:
 
 - [ ] Test has a `[Jira:Component]` tag or `ci-test-mapping` entry for ownership
 - [ ] Test produces deterministic pass/fail results (no pass-only-on-failure)
@@ -901,187 +648,156 @@ Before assigning a test to any suite, verify:
 - [ ] Test duration is under 5 minutes (longer tests need architect approval)
 - [ ] Parallel tests are non-disruptive and can run alongside any other test
 - [ ] Serial tests restore cluster to original state after completion
-- [ ] Test passes at >= 99% for blocking status (or has `Informing()` lifecycle)
+- [ ] Test meets the pass-rate bar for its target suite (>= 95% to leave
+      `candidate`, >= 98% to leave `active`)
 
-## Recommended Payload Jobs for Validation
+## Validating After Membership Changes
 
-After changing suite membership, run payload jobs to validate:
+Run payload jobs to validate suite changes (existing jobs keep their names;
+the suites they run change via `TEST_SUITE`):
 
 For parallel suite changes:
 ```
 /payload-job periodic-ci-openshift-hypershift-release-4.22-periodics-e2e-aws-ovn-conformance
 /payload-job periodic-ci-openshift-release-master-nightly-4.22-e2e-metal-ipi-ovn-ipv6
-/payload-job periodic-ci-openshift-release-master-ci-4.22-e2e-aws-upgrade-ovn-single-node
 ```
 
 For serial suite changes:
 ```
 /payload-job periodic-ci-openshift-hypershift-release-4.22-periodics-e2e-aws-ovn-conformance-serial
-/payload-job periodic-ci-openshift-release-master-nightly-4.22-e2e-aws-ovn-single-node-serial
 ```
 
 ## Examples
 
-### Example 1: Add a New Test to the Active Suite
+### Example 1: Assign a Candidate Shard to a New Test
 
-Labels live inline on the node — `ACTIVE` + a shard, plus `Informing()`
-while it stabilizes:
-
-```go
-var _ = g.Describe("[sig-storage] CSI volume snapshot", func() {
-    g.It("should create and restore a volume snapshot",
-        g.Label("ACTIVE", "SHARD-01"), ote.Informing(), func() {
-        // test implementation
-    })
-})
-```
-
-### Example 2: Promote a Test from Active to Stable
-
-After confirming >= 99.5% pass rate and feature GA, edit the labels on the
-test's own node — swap `ACTIVE` for `STABLE`, drop `Informing()`:
+The author wrote the test with no suite metadata; the agent makes membership
+explicit:
 
 ```go
-var _ = g.Describe("[sig-storage] CSI volume snapshot", func() {
-    g.It("should create and restore a volume snapshot",
-        g.Label("STABLE", "SHARD-01"), func() {
-        // test implementation
-    })
-})
+// before (author's PR, no suite metadata)
+g.It("should do the thing", func() { ... })
+
+// after (agent PR): candidate shard, parallel mode
+g.It("should do the thing", ote.Suites("openshift/conformance/parallel/candidate-01"), func() { ... })
 ```
 
-### Example 3: Define a Feature Suite Composing into Active
+### Example 2: Promote candidate → active (with Informing() removal)
+
+After >= 3 weeks in `candidate` and >= 95% pass rate, the agent rewrites the
+suite and removes any `Informing()` in the same PR:
 
 ```go
-ext.AddSuite(e.Suite{
-    Name:    "mycomponent/csi-snapshots",
-    Parents: []string{"openshift/active-01"},
-    Qualifiers: []string{
-        `labels.exists(l, l=="CSI-SNAPSHOTS")`,
-    },
-})
+// before: candidate, still Informing (author's choice)
+g.It("should do the thing", ote.Suites("openshift/conformance/parallel/candidate-01"), ote.Informing(), func() { ... })
+
+// after: active, Informing() removed — the test is natively blocking now,
+// but active runs periodics only, so it cannot gate a payload
+g.It("should do the thing", ote.Suites("openshift/conformance/parallel/active-01"), func() { ... })
 ```
 
-Later, when promoting to stable:
+### Example 3: Promote active → stable
+
+After >= 98% pass rate, 2 main-line GAs since first appearance (from CI
+result history, not stored metadata), and no per-variant regressions:
 
 ```go
-ext.AddSuite(e.Suite{
-    Name:    "mycomponent/csi-snapshots",
-    Parents: []string{"openshift/stable-02"},
-    Qualifiers: []string{
-        `labels.exists(l, l=="CSI-SNAPSHOTS")`,
-    },
-})
+g.It("should do the thing", ote.Suites("openshift/conformance/parallel/stable-05"), func() { ... })
 ```
 
-### Example 4: Set Up a Spot-Check Suite
+The test now gates payloads. Pick the shard with the lowest total runtime.
 
-For a feature requiring etcd vertical scaling (uncommon cluster config):
+### Example 4: Designate a stable test as core (minimal)
+
+A human or the agent designates the test as critical product functionality —
+the test **moves** out of its stable shard:
 
 ```go
-// Define the spot check suite
-ext.AddSuite(e.Suite{
-    Name: "openshift/spot-check/etcd-scaling",
-    Qualifiers: []string{
-        `labels.exists(l, l=="SPOT-CHECK-ETCD-SCALING")`,
-    },
-})
+// before: stable-05
+g.It("core smoke check", ote.Suites("openshift/conformance/parallel/stable-05"), func() { ... })
 
-// Label the test inline at its definition
-g.It("vertical scaling", g.Label("SPOT-CHECK-ETCD-SCALING"), func() { /* ... */ })
+// after: minimal (not also stable — every stable-01 run includes minimal)
+g.It("core smoke check", ote.Suites("openshift/conformance/parallel/minimal"), func() { ... })
 ```
-
-CI job config (development phase, ~2x/day). Pass `--cluster-stability` via
-`TEST_ARGS` so sensitive monitortests flake instead of failing the job (see
-[Spot-Check Suites](#spot-check-suites)):
-```yaml
-- as: e2e-aws-etcd-scaling
-  cron: "0 6,18 * * *"
-  steps:
-    env:
-      TEST_SUITE: openshift/spot-check/etcd-scaling
-      TEST_ARGS: "--cluster-stability=SpotCheck"
-```
-
-After GA + 1 release, reduce to monthly:
-```yaml
-  cron: "0 6 1 * *"  # 1st of each month
-```
-
-Component Readiness will flag if no pass is recorded within 30 days.
 
 ### Example 5: Rebalance Shards
 
 ```
-User: The stable-01 job is running 45 minutes but stable-02 only runs 25 minutes. Rebalance them.
+User: The stable-01 job is running 45 minutes but stable-02 only runs 25
+minutes. Rebalance them.
 
 Steps:
-1. Query per-test runtimes in stable-01 via Sippy
+1. Query per-test runtimes in stable-01 (bigquery-ci-data:jobs-and-tests)
 2. Identify ~10 minutes of tests to move from stable-01 to stable-02
-3. Update SHARD-01 → SHARD-02 labels on selected tests
+3. Rewrite the suite name on the selected tests (stable-01 -> stable-02)
 4. Verify both shards are ~35 minutes after the change
 ```
 
-### Example 6: Initialize Labels for an Existing Repo
+If all shards are full, register a new shard first (static suite in origin +
+CI job in openshift/release), then move tests into it.
+
+### Example 6: Declare a Dedicated Suite
+
+```go
+g.It("should scale etcd from three to five members [Serial]", ote.Suites("openshift/etcd/scaling"), func() { ... })
+```
+
+The owning team wires the job (cadence, tier, `--cluster-stability` if the
+tests disrupt the cluster) and, if it runs less than daily, marks it
+spot-check in the Sippy variant registry. The agent does not manage this
+test.
+
+### Example 7: Seed an Existing Repo During Migration
 
 ```
-User: We're adopting the new suite model in this repo. Bootstrap labels for the existing conformance tests.
+User: We're adopting the new suite model in this repo. Seed the existing
+conformance tests.
 
 Steps:
-1. Enumerate members of the classic conformance suites. On origin the classic
-   suites are NOT OTE-queryable, so read the [Suite:...] name tag:
-   ./openshift-tests list tests -o names | grep 'Suite:openshift/conformance/parallel'
-2. For each test, query Sippy for 30d pass rate + run count
-3. Classify: pass rate >= 99.5% → STABLE (blocking); every not-yet-stable test
-   (lower pass rate OR insufficient data) → ACTIVE + Informing()
-4. Seed everything into SHARD-01 (stable→SHARD-01, active→SHARD-01). Do NOT
-   invent SHARD-02+ at init — sharding is runtime-packing, split later via the
-   rebalancing workflow once real per-test runtimes exceed one shard's budget
-5. Add the labels inline on each test's g.It node (origin & component repos):
-   STABLE + SHARD-01 for graduated tests; ACTIVE + SHARD-01 + ote.Informing()
-   for not-yet-stable ones (on older-OTE repos with no Informing() decorator,
-   use an inline "Informing" label and translate it to spec.Lifecycle in
-   main.go — walk the Informing label, never ACTIVE). For o/k, add name-matched
-   entries to its centralized carry labels.go instead (rebase-safe). Plain
-   labels only, no name annotation. Register the lifecycle suites once via
-   AddGlobalSuite.
-6. Add the plain Conformance label inline on the g.It node of each test in the
-   agreed minimal set (same label upstream uses; the exact downstream set is
-   not yet finalized) so they land in conformance/*/minimal
-7. make build; list each new suite; confirm counts (do NOT open a PR — the
+1. Enumerate the repo's conformance tests (list with the fake kubeconfig on
+   origin; filter on the legacy [Suite:...] name tags)
+2. For each test, query Sippy for pass rate, run count, first appearance,
+   and per-variant results
+3. Classify: standard [Early]/[Late] -> skip (no suite); Informing() or
+   recently-added -> candidate; >= 98% + 2 releases + no variant regressions
+   -> stable; upstream [Conformance] -> already in minimal (no edit);
+   everything else -> active
+4. Write ote.Suites(...) inline at each test's definition, all into the 01
+   shard of the target suite (o/k: rules table instead)
+5. Run the lightweight check; confirm counts (do NOT open a PR — the
    maintainer handles GitHub interaction)
 ```
 
 ## Notes
 
-- The `openshift/conformance` suites should shrink over time into
-  `openshift/conformance/*/minimal`. Membership there is label-driven: a
-  test is in minimal conformance because it carries the plain `Conformance`
-  label (the same ginkgo-style label upstream uses; downstream repos reuse
-  it, no `[Conformance]` annotation), filtered by the suite's `Qualifiers` —
-  not because of a curated name list or its lifecycle phase. The mechanism is
-  decided; the exact downstream membership is not yet finalized.
-- Feature suites compose into parent suites via the OTE `Parents` field.
-  Move a feature between suites by updating its parent.
-- Always use OTE labels (inline `g.Label(...)` on the test's node) and suite
-  `Qualifiers` (CEL expressions) for suite membership. This is the
-  forward-looking approach preferred over `[Suite:...]` tags in test names.
-- Both `active` and `stable` are explicitly sharded (`active-01`,
-  `stable-01`, `stable-02`, ...). Explicit sharding is used instead of
-  auto-sharding because auto-sharding does not work in constrained
-  environments like vSphere.
+- Suite membership is declared with `ote.Suites(...)` inline at the test's
+  definition — never conformance `[Suite:...]` name tags (deprecated), never
+  a centralized name-matched map in repos that own their source.
+- The conformance name strings (`[Suite:openshift/conformance/...]`) and the
+  old conformance suites are removed one full release after GA. Dedicated
+  suites keep their own `[Suite:...]` name strings; the per-test `Informing()`/`Blocking()` lifecycle is
+  kept (other systems consume it).
+- The agent is the only writer of lifecycle suites; the straight-to-`stable`
+  override (authoring a test directly into `stable`/`minimal`) requires
+  approval and is reported by the agent if unapproved. Dedicated suites are
+  exempt from that reporting.
+- Explicit sharding (in the suite name) is used instead of auto-sharding
+  because auto-sharding does not work in constrained environments like
+  vSphere.
 - Tests ported from `openshift-tests-private` should include the `[OTP]`
   annotation. Tests ported from Level 0 should include `[Level0]`.
-- Use `Informing()` lifecycle for new tests during their 2–3 sprint
-  stabilization period.
-- For `openshift/kubernetes`, keep all OpenShift-specific labeling in the
-  single centralized file to avoid rebase conflicts with upstream.
+- Open questions tracked in the enhancement: notification mechanism for
+  stalled candidates, a repeatable rule for designating `minimal` tests,
+  pass-rate sample minimums (TRT), override approval/tracking, candidate
+  job variants and cadence, payload aggregation reduction, and naming for
+  the new periodic jobs.
 
 ## See Also
 
 - Enhancement: openshift/enhancements — "Test Suites"
   (`enhancements/testing/test-suites.md`) — authoritative source for this skill
-- Related Skill: `ci:ask-sippy` (query test pass rates and job runtimes)
-- Related Skill: `ci:fetch-test-runs` (get detailed test run data)
-- Related Skill: `ci:fetch-test-report` (get test reports for a job)
-- Related Skill: `ci:oc-auth` (authenticate for Sippy access)
+- Related Skill: `ci:fetch-test-report` (pass rates; per-variant rows with `--no-collapse`)
+- Related Skill: `teams:get-release-dates` (GA dates, for the release-age rules)
+- Related Skill: `teams:list-regressions` (Component Readiness regressions for a test)
+- Related Skill: `bigquery-ci-data:jobs-and-tests` (per-test durations for shard balancing)
+- Related Skill: `ci:fetch-test-runs` (failure details for a specific test)
