@@ -1,0 +1,8 @@
+{
+  "name": "gopls-lsp",
+  "description": "Empty eval placeholder that satisfies the golang plugin's dependency on gopls-lsp, which lives outside this repository",
+  "version": "1.0.0",
+  "author": {
+    "name": "github.com/openshift-eng"
+  }
+}

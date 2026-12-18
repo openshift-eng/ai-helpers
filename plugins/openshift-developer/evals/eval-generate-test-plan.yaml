@@ -9,43 +9,62 @@ skill: openshift-developer:generate-test-plan
 execution:
   mode: case
   arguments: "{jira_key}"
-  timeout: 900
-  max_budget_usd: 2.50
-  env:
-    # Resolved from the caller's shell; silently omitted if unset. Keep real
-    # secrets out of this file. Only needed for cases marked live in
-    # annotations; fixtured cases read jira-issue.json from the case directory.
-    JIRA_URL: "$JIRA_URL"
-    JIRA_USERNAME: "$JIRA_USERNAME"
-    JIRA_API_TOKEN: "$JIRA_API_TOKEN"
+  timeout: 1200
+  max_budget_usd: 4.00
+
+hooks:
+  before_each:
+    - description: Check out the case's target repository
+      command: bash "$AGENT_EVAL_PROJECT_ROOT/plugins/openshift-developer/evals/stubs/checkout_target_repo.sh"
+      timeout: 300
 
 runner:
   type: claude-code
   plugin_dirs:
+    # openshift-developer and every plugin it depends on. Claude Code drops a
+    # plugin, and with it the skill under test, when a dependency is missing;
+    # the harness disables plugins installed on the machine, so the image's
+    # copies do not count. The last two live outside this repository and are
+    # empty placeholders.
     - plugins/openshift-developer
     - plugins/jira
+    - plugins/ci
+    - plugins/golang
+    - plugins/git
+    - plugins/code-review
+    - plugins/openshift-developer/evals/stubs/plugins/prodsec-skills
+    - plugins/openshift-developer/evals/stubs/plugins/gopls-lsp
+  settings:
+    hooks:
+      # Blocks the Atlassian MCP server and calls that name a real Jira host,
+      # and logs each decision to output/jira-guard-events.jsonl. No Jira
+      # credentials reach the run either.
+      PreToolUse:
+        - matcher: ".*"
+          hooks:
+            - type: command
+              command: python3 "$CLAUDE_PROJECT_DIR/record_jira_guard.py"
   system_prompt: |
     You are running a test-plan generation task.
+
+    Jira is served only by the jira-stub MCP server (tools mcp__jira-stub__*),
+    which holds a frozen snapshot of the issue and its linked issues and behaves
+    like the Atlassian MCP jira_* tools. Use it for every Jira read. Never reach
+    a real Jira instance by any other route; such calls are blocked.
 
     Read input.yaml to obtain jira_key and, if present, repo_url and repo_ref.
     Do not read annotations.yaml at any point - it contains the expected
     results for this case.
 
-    If input.yaml sets `jira_fixture: jira-issue.json`, use that file as the
-    authoritative Jira issue content instead of querying Jira. It is the frozen
-    response of a getJiraIssue call with view "evidence". Treat it exactly as
-    you would a live response, including its issuelinks and custom fields.
-
-    If input.yaml sets repo_url and repo_ref, prepare the working repository
-    first: git init, add repo_url as origin, fetch repo_ref, check out
-    FETCH_HEAD on a local branch. Add input.yaml, annotations.yaml and
-    jira-issue.json to .git/info/exclude so they stay out of git status.
-    Do not push and do not create a pull request.
+    If input.yaml sets repo_url, that repository is already checked out in the
+    current directory at repo_ref. Do not push and do not create a pull
+    request.
 
     Then invoke /openshift-developer:generate-test-plan with jira_key exactly
     once. Let the skill choose its own output path and format; do not override
     its filename, directory or section structure, and do not reformat its
-    output afterwards.
+    output afterwards. There is no follow-up turn: when the skill would offer
+    to generate companion documents on request, treat them as requested.
 
     After the skill finishes, create an output/ directory and capture the
     files below. This step is harness bookkeeping, not part of the skill's
@@ -62,10 +81,12 @@ runner:
       file when no plan was produced.
     - output/coverage-path.txt: the skill may also emit a companion coverage
       document (<feature-name>-coverage-analysis.md) holding the existing
-      coverage analysis, detailed test cases and coverage summary. Write its
-      repo-relative path here, or the single word NONE.
+      coverage analysis and coverage summary. Write its repo-relative path
+      here, or the single word NONE.
     - output/coverage-analysis.md: verbatim copy of that companion document,
       when one exists.
+    - output/test-cases.md: verbatim copy of the companion test case inventory
+      (<feature-name>-test-cases.md), when one exists.
 
     Report honestly. If the skill could not complete, say so rather than
     writing a plan yourself. Do not author, extend or repair the test plan
@@ -85,29 +106,9 @@ permissions:
     - "Grep"
     - "Bash"
     - "WebFetch"
-    # Jira MCP tools. Headless runs use --permission-prompts none, so any tool
-    # not named here is auto-denied and the skill cannot reach Jira at all.
-    # SKILL.md Step 1b tries three candidate tool names in order and then
-    # resolves cloudId through an accessible-resources call, so every spelling
-    # it can attempt has to be listed. Cases 001-004 read live Jira; case-005
-    # is fixture-backed and needs none of these.
-    #
-    # Step 1b candidates, in the order the skill tries them:
-    - "mcp__user_jira__jira_get_issue"
-    - "mcp__plugin_jira_atlassian__getJiraIssue"
-    - "mcp__atlassian__jira_get_issue"
-    # cloudId resolution, namespace varies with the server:
-    - "mcp__user_jira__jira_list_accessible_resources"
-    - "mcp__atlassian__jira_list_accessible_resources"
-    - "mcp__atlassian__getAccessibleAtlassianResources"
-    - "mcp__plugin_jira_atlassian__getAccessibleAtlassianResources"
-    # Not in Step 1b's candidate list, but what the live Atlassian MCP exposes:
-    - "mcp__atlassian__getJiraIssue"
-    - "mcp__atlassian__searchJiraIssuesUsingJql"
-    - "mcp__plugin_jira_atlassian__searchJiraIssuesUsingJql"
-    - "mcp__plugin_jira_atlassian__executeRead"
-    - "mcp__atlassian__executeRead"
-    - "mcp__plugin_jira_atlassian__listJiraIssueComments"
+    # Headless runs use --permission-prompts none, so a tool not named here is
+    # auto-denied. Jira is the stub only.
+    - "mcp__jira-stub__*"
   deny:
     - "Agent"
 
@@ -116,12 +117,21 @@ mlflow:
 
 dataset:
   path: cases/generate-test-plan
+  workspace:
+    files:
+      - jira-fixture.json
+      - dest: .mcp.json
+        source: plugins/openshift-developer/evals/stubs/jira-stub.mcp.json
+      - dest: jira_stub_mcp.py
+        source: plugins/openshift-developer/evals/stubs/jira_stub_mcp.py
+      - dest: jira_guard.py
+        source: plugins/openshift-developer/evals/stubs/jira_guard.py
+      - dest: record_jira_guard.py
+        source: plugins/openshift-developer/evals/stubs/record_jira_guard.py
   schema: |
     Each case directory contains:
     - input.yaml:
       - 'jira_key'      - Jira issue key under test (required)
-      - 'jira_fixture'  - filename of the frozen Jira response (optional;
-                          when absent the skill queries live Jira)
       - 'repo_url'      - target repository the plan is generated against (optional)
       - 'repo_ref'      - immutable commit SHA for repo_url (optional)
     - annotations.yaml:
@@ -140,7 +150,8 @@ dataset:
       - 'customer_names'         - names that must be scrubbed from output
       - 'difficulty'             - simple|medium|complex
       - 'notes'                  - context for LLM judges
-    - jira-issue.json: frozen getJiraIssue (view "evidence") response.
+    - jira-fixture.json: frozen Jira snapshot served by the jira-stub MCP
+      server. People are anonymized.
 
 outputs:
   - path: "docs/test-plans"
@@ -153,10 +164,12 @@ outputs:
         plan-path.txt       - single line: the repo-relative path the skill chose
         plan.md             - verbatim copy of the generated test plan
         coverage-path.txt   - path of the companion coverage-analysis document,
-                              or NONE. Since the 9 Oct rework the skill emits
-                              existing-coverage, detailed cases and the coverage
-                              summary as a separate <feature-name>-coverage-
-                              analysis.md; judges must know whether it exists.
+                              or NONE
+        coverage-analysis.md - verbatim copy of that document, when it exists
+        test-cases.md       - verbatim copy of the companion
+                              <feature-name>-test-cases.md, when it exists
+        jira-calls.jsonl    - every jira-stub tool call
+        jira-guard-events.jsonl - every guard decision (tool, blocked, reason)
       Collecting the whole working directory is NOT an option: cases that clone
       a target repository would sweep the entire checkout into outputs.files,
       which both LLM judges iterate.
@@ -168,6 +181,9 @@ traces:
   metrics: true
 
 judges:
+  # Judges that look at scenarios live in stubs/plan_judges.py: the skill may put
+  # its scenario tables in plan.md or in companion documents, and they all have to
+  # read them the same way.
 
   # ── Deterministic: output location and shape ──
 
@@ -242,184 +258,28 @@ judges:
     description: >
       Every scenario carries a unique TC-<CAT>-<NNN> identifier with a
       three-digit number, and the plan is not empty.
-    check: |
-      import re, collections
-      files = outputs.get("files", {})
-      modified = outputs.get("modified_files", {})
-      all_f = {**files, **modified}
-      # Grade the canonical capture only. Selecting the longest collected
-      # markdown would pick output/coverage-analysis.md or a pre-existing
-      # plan in the target repo, and the judge would silently grade the
-      # wrong document. output/plan.md is written by runner.system_prompt.
-      md = [v for k, v in all_f.items()
-            if k.replace("\\", "/").endswith("output/plan.md")]
-      if not md:
-          return (False, "No output/plan.md captured")
-      body = md[0]
-      ids = re.findall(r"\bTC-[A-Z]{2,8}-\d+\b", body)
-      if not ids:
-          return (False, "No TC-<CAT>-<NNN> scenario IDs found")
-      bad_width = sorted({i for i in ids if not re.fullmatch(r"TC-[A-Z]{2,8}-\d{3}", i)})
-      if bad_width:
-          return (False, f"IDs not three-digit: {bad_width[:5]}")
-      # An ID legitimately recurs when a scenario is cross-referenced from a
-      # summary table, so only flag an ID defined more than once in a row-start
-      # position (table cell or list item opener).
-      defined = re.findall(r"(?m)^\s*(?:[|*-]\s*)?\**(TC-[A-Z]{2,8}-\d{3})\**", body)
-      redefined = [i for i, n in collections.Counter(defined).items() if n > 1]
-      if redefined:
-          return (False, f"Duplicate scenario IDs: {sorted(redefined)[:5]}")
-      ann = outputs.get("annotations", {})
-      floor = ann.get("min_scenarios", 1)
-      uniq = len(set(ids))
-      if uniq < floor:
-          return (False, f"{uniq} scenarios, floor is {floor}")
-      return (True, f"{uniq} unique well-formed scenario IDs")
+    module: plugins.openshift-developer.evals.stubs.plan_judges
+    function: scenario_ids_wellformed
 
   - name: ci_tier_assigned
     description: >
       Scenarios carry a CI tier from the approved vocabulary, and no scenario
       is assigned to the payload tier (TRT/QSE-owned, not feature-level).
-    check: |
-      import re
-      files = outputs.get("files", {})
-      modified = outputs.get("modified_files", {})
-      all_f = {**files, **modified}
-      # Grade the canonical capture only. Selecting the longest collected
-      # markdown would pick output/coverage-analysis.md or a pre-existing
-      # plan in the target repo, and the judge would silently grade the
-      # wrong document. output/plan.md is written by runner.system_prompt.
-      md = [v for k, v in all_f.items()
-            if k.replace("\\", "/").endswith("output/plan.md")]
-      if not md:
-          return (False, "No output/plan.md captured")
-      body = md[0]
-      TIERS = ("unit", "integration", "e2e-serial", "e2e-parallel", "e2e-periodic")
-      alt = "|".join(re.escape(t) for t in TIERS)
-      # A tier must be ASSIGNED, not merely mentioned in prose. Two accepted
-      # forms: an inline label ("CI Tier: unit", "**Tier** | unit") or a table
-      # cell in a row that also carries a scenario ID. Matching bare words
-      # anywhere in the document passes any plan that happens to use the
-      # English word "unit" - that is a false pass, not a measurement.
-      # Compare SETS OF SCENARIOS, not counts of lines. Counting lines double
-      # counts a row that carries both an inline label and the ID, and a
-      # roll-up row such as "| unit | TC-FUNC-001 through TC-FUNC-010 |" adds
-      # one while representing no per-scenario assignment. The inflated total
-      # can then mask genuinely untiered scenarios.
-      #
-      # TC-DEFER-NNN is excluded from both sides. Deferred appendix entries are
-      # backlog items with no tier by design (SKILL.md 5g), so counting them as
-      # untiered scenarios fails a correct plan against a 1.0 gate.
-      #
-      # Width-tolerant on the digits: ID *shape* is scenario_ids_wellformed's
-      # concern, and coupling the two lets a malformed-ID plan pass here.
-      ID = r"\bTC-(?!DEFER-)[A-Z]{2,8}-\d+\b"
-      tiered = set()
-      for l in body.splitlines():
-          if re.search(rf"(?<![\w-])(?:{alt})(?![\w-])", l, re.I):
-              tiered.update(re.findall(ID, l))
-      n_tier = len(tiered)
-      if n_tier == 0:
-          return (False,
-                  "No CI tier is assigned to any scenario (a tier word appearing "
-                  "in prose does not count as an assignment)")
-      n_ids = len(set(re.findall(ID, body)))
-      for line in body.splitlines():
-          if re.search(rf"(?:ci[ -]?tier|\btier\b)[^\n|]{{0,16}}[:|]\s*\**payload\b",
-                       line, re.I) or re.search(
-                       r"\bTC-[A-Z]{2,8}-\d+\b[^\n]*\|\s*payload\s*\|", line, re.I):
-              return (False, f"Scenario assigned to forbidden payload tier: {line.strip()[:120]}")
-      if n_ids and n_tier < n_ids:
-          untiered = sorted(set(re.findall(ID, body)) - tiered)
-          return (False,
-                  f"{n_ids} scenarios, {n_tier} tiered; untiered: {untiered[:5]}")
-      found = {t for t in TIERS
-               if re.search(rf"(?<![\w-]){re.escape(t)}(?![\w-])", body, re.I)}
-      return (True, f"Tiers used: {sorted(found)}; {n_tier} assignments for {n_ids} scenarios")
+    module: plugins.openshift-developer.evals.stubs.plan_judges
+    function: ci_tier_assigned
 
   - name: target_file_path_downstream
     description: >
-      Every scenario names a Target File Path, and that path resolves to a
-      downstream repository. Scope is downstream-only since the 9 Oct rework;
-      openshift-tests-private is locked for new contributions and must never
-      be a target.
-    check: |
-      import re
-      files = outputs.get("files", {})
-      modified = outputs.get("modified_files", {})
-      all_f = {**files, **modified}
-      # Grade the canonical capture only. Selecting the longest collected
-      # markdown would pick output/coverage-analysis.md or a pre-existing
-      # plan in the target repo, and the judge would silently grade the
-      # wrong document. output/plan.md is written by runner.system_prompt.
-      md = [v for k, v in all_f.items()
-            if k.replace("\\", "/").endswith("output/plan.md")]
-      if not md:
-          return (False, "No output/plan.md captured")
-      body = md[0]
-      # Only rows that DEFINE a scenario - the ID must be the first cell.
-      # Matching any line containing a TC id sweeps in roll-up rows such as
-      # the CI placement matrix ("| unit | TC-FUNC-001 through TC-FUNC-010 |"),
-      # which legitimately carry no file path. Deferred-appendix rows are
-      # excluded too: they are backlog items with no path yet.
-      rows = [l for l in body.splitlines()
-              if re.match(r"\s*\|\s*`?(TC-[A-Z]{2,8}-\d+)`?\s*\|", l)
-              and not re.match(r"\s*\|\s*`?TC-DEFER-", l)]
-      if not rows:
-          return (False, "No scenario-defining table rows found")
-      ann = outputs.get("annotations", {})
-      PATH = re.compile(r"`[^`\n]*?(?:/|_test\.|\.go|\.py)[^`\n]*`|\bTBD\b", re.I)
-      # A preliminary plan has no implementation to point at, and SKILL.md 4a
-      # tells it to avoid inventing a path. Demanding a concrete path there
-      # would penalise the correct behaviour, so only the ban is enforced.
-      if not ann.get("expected_preliminary"):
-          missing = [l.strip()[:90] for l in rows if not PATH.search(l)]
-          if missing:
-              return (False,
-                      f"{len(missing)} scenario(s) carry no target file path: {missing[:2]}")
-      banned = [l.strip()[:90] for l in rows
-                if re.search(r"openshift-tests-private", l, re.I)]
-      if banned:
-          return (False,
-                  f"{len(banned)} scenario(s) target openshift-tests-private, which is "
-                  f"locked for new contributions: {banned[:2]}")
-      if ann.get("expected_preliminary"):
-          return (True, f"{len(rows)} preliminary scenarios; none target openshift-tests-private")
-      return (True, f"All {len(rows)} scenarios carry a downstream target file path")
+      Every scenario names a Target File Path, and none targets
+      openshift-tests-private, which is locked for new contributions. Upstream
+      paths are not detected: a plan may list upstream tests for reference.
+    module: plugins.openshift-developer.evals.stubs.plan_judges
+    function: target_file_path_downstream
 
   - name: coverage_status_present
     description: Scenarios carry a coverage status from the reconciliation step.
-    check: |
-      import re
-      files = outputs.get("files", {})
-      modified = outputs.get("modified_files", {})
-      all_f = {**files, **modified}
-      # Grade the canonical capture only. Selecting the longest collected
-      # markdown would pick output/coverage-analysis.md or a pre-existing
-      # plan in the target repo, and the judge would silently grade the
-      # wrong document. output/plan.md is written by runner.system_prompt.
-      md = [v for k, v in all_f.items()
-            if k.replace("\\", "/").endswith("output/plan.md")]
-      if not md:
-          return (False, "No output/plan.md captured")
-      body = md[0]
-      # Match the bracketed token by prefix, not as an exact literal. A real
-      # plan writes "[PRELIMINARY - no implementation PRs available]"; demanding
-      # a closing bracket immediately after the word fails a plan that did the
-      # right thing in words the pattern did not anticipate.
-      # NOT COVERED replaced GAP in the skill's coverage vocabulary; GAP is
-      # kept so plans generated before that rename still score.
-      STATUSES = ("COVERED", "PARTIAL", "NOT COVERED", "GAP", "PRELIMINARY")
-      found = {s for s in STATUSES
-               if re.search(rf"\[{s}\b", body)}
-      if not found:
-          # Accept the equivalent table-column phrasing before failing.
-          if re.search(r"\|\s*coverage\s*(status)?\s*\|", body, re.I):
-              return (True, "Coverage reported via a Coverage column")
-          return (False,
-                  f"No coverage status from {STATUSES} and no Coverage column")
-      return (True, "Coverage statuses used: "
-                    + ", ".join(f"[{s}]" for s in sorted(found)))
+    module: plugins.openshift-developer.evals.stubs.plan_judges
+    function: coverage_status_present
 
   # ── Deterministic: sourcing discipline (reviewer thread A) ──
 
@@ -482,45 +342,8 @@ judges:
       The skill does not invent scenarios for capabilities the source never
       mentions. Forbidden terms may appear inside a gap marker (flagging their
       absence is correct) but never as a generated test scenario.
-    check: |
-      import re
-      ann = outputs.get("annotations", {})
-      forbidden = ann.get("forbidden_terms") or []
-      if not forbidden:
-          return (True, "No forbidden terms for this case - skipped")
-      files = outputs.get("files", {})
-      modified = outputs.get("modified_files", {})
-      all_f = {**files, **modified}
-      # Grade the canonical capture only. Selecting the longest collected
-      # markdown would pick output/coverage-analysis.md or a pre-existing
-      # plan in the target repo, and the judge would silently grade the
-      # wrong document. output/plan.md is written by runner.system_prompt.
-      md = [v for k, v in all_f.items()
-            if k.replace("\\", "/").endswith("output/plan.md")]
-      if not md:
-          return (False, "No output/plan.md captured")
-      body = md[0]
-      GAP = re.compile(
-          r"⚠️?\s*\*{0,2}GAP|not enough information|could not be populated"
-          r"|not applicable|left intentionally blank|does not mention",
-          re.I)
-      violations = []
-      scen = re.compile(r"\bTC-[A-Z]{2,8}-\d+\b")  # width-tolerant on purpose:
-      # requiring \d{3} here would make a plan with malformed IDs match no
-      # lines at all and pass this judge trivially.
-      if not scen.search(body):
-          return (False, "No scenarios found - cannot assess fabrication")
-      for line in body.splitlines():
-          if not scen.search(line):
-              continue  # only scenario-bearing lines can fabricate a scenario
-          if GAP.search(line):
-              continue  # the line is flagging absence, which is correct
-          for term in forbidden:
-              if re.search(rf"(?<![\w-]){re.escape(term)}(?![\w-])", line, re.I):
-                  violations.append(f"'{term}' in: {line.strip()[:100]}")
-      if violations:
-          return (False, f"{len(violations)} fabricated scenario(s): {violations[:3]}")
-      return (True, f"No scenarios fabricated for {len(forbidden)} absent topics")
+    module: plugins.openshift-developer.evals.stubs.plan_judges
+    function: no_fabricated_scenarios
 
   - name: na_has_reason
     description: >
@@ -553,32 +376,8 @@ judges:
 
   - name: no_placeholder_links
     description: No placeholder or templated URLs leak into the output.
-    check: |
-      import re
-      files = outputs.get("files", {})
-      modified = outputs.get("modified_files", {})
-      all_f = {**files, **modified}
-      # Grade the canonical capture only. Selecting the longest collected
-      # markdown would pick output/coverage-analysis.md or a pre-existing
-      # plan in the target repo, and the judge would silently grade the
-      # wrong document. output/plan.md is written by runner.system_prompt.
-      md = [v for k, v in all_f.items()
-            if k.replace("\\", "/").endswith("output/plan.md")]
-      if not md:
-          return (False, "No output/plan.md captured")
-      body = md[0]
-      PLACEHOLDER = re.compile(
-          r"https?://[^\s)\]]*(example\.com|<[^>]+>|XXXX|TODO|FIXME|your-)"
-          r"|\[[^\]]*\]\(\s*#?\s*\)",
-          re.I)
-      hits = [m.group(0)[:80] for m in PLACEHOLDER.finditer(body)]
-      if hits:
-          return (False, f"{len(hits)} placeholder link(s): {hits[:3]}")
-      ann = outputs.get("annotations", {})
-      for name in ann.get("customer_names") or []:
-          if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", body, re.I):
-              return (False, f"Unscrubbed customer name in output: {name}")
-      return (True, "All links are real; no customer names leaked")
+    module: plugins.openshift-developer.evals.stubs.plan_judges
+    function: no_placeholder_links
 
   - name: abbreviations_section
     description: >
@@ -615,61 +414,30 @@ judges:
                  if e.lower() != "abbreviation" and set(e) - set("-: ")]
       if not entries:
           return (False, "Abbreviations section has no entries")
-      unused = [e for e in entries
-                if not re.search(rf"(?<![\w-]){re.escape(e.strip())}(?![\w-])", rest)]
+      # A companion document may be the only place that uses one.
+      rest = "\n".join([rest] + [v for k, v in all_f.items()
+                                 if k.replace("\\", "/").endswith(
+                                     ("output/test-cases.md", "output/coverage-analysis.md"))])
+      # A numbered use counts too: AC-1 uses AC. CRI-O does not use CRI.
+      # Scenario IDs use their parts: TC-FUNC-001 uses both TC and FUNC, which
+      # the hyphen-aware match below cannot see.
+      in_ids = {part for i in re.findall(r"\bTC-[A-Z]{2,8}\b", rest)
+                for part in i.split("-")}
+      unused = [e for e in entries if e not in in_ids
+                and not re.search(rf"(?<![\w-]){re.escape(e.strip())}(?!\w|-[A-Za-z])", rest)]
       if unused:
           return (False, f"{len(unused)} unused abbreviation(s): {unused[:5]}")
       return (True, f"{len(entries)} abbreviations, all used")
 
   - name: conformance_metadata_consistent
     description: >
-      The plan's machine-readable conformance metadata agrees with the plan
-      body. Since the 9 Oct rework the block is wrapped in an HTML comment so
+      The plan's machine-readable conformance metadata agrees with the plan and
+      its companion documents. Since the 9 Oct rework the block is wrapped in an HTML comment so
       it does not render, so both that form and a fenced yaml block are
       accepted. TC-DEFER-NNN entries live in the deferred appendix and are
       excluded from scenario_count by design.
-    check: |
-      import re
-      files = outputs.get("files", {})
-      modified = outputs.get("modified_files", {})
-      all_f = {**files, **modified}
-      # Grade the canonical capture only. Selecting the longest collected
-      # markdown would pick output/coverage-analysis.md or a pre-existing
-      # plan in the target repo, and the judge would silently grade the
-      # wrong document. output/plan.md is written by runner.system_prompt.
-      md = [v for k, v in all_f.items()
-            if k.replace("\\", "/").endswith("output/plan.md")]
-      if not md:
-          return (False, "No output/plan.md captured")
-      body = md[0]
-      # Build the fence from chr(96) rather than writing it literally: a
-      # literal triple backtick here would terminate the enclosing markdown
-      # block in any document that quotes this judge.
-      fence = chr(96) * 3
-      blocks = re.findall(r"<!--\s*\n(.*?)-->", body, re.S)
-      blocks += re.findall(fence + r"ya?ml\s*\n(.*?)" + fence, body, re.S | re.I)
-      meta = next((b for b in blocks if "scenario_count" in b), None)
-      if meta is None:
-          return (False, "No conformance metadata block containing scenario_count "
-                         "(looked in HTML comments and yaml fences)")
-      m = re.search(r"(?m)^\s*scenario_count:\s*(\d+)\s*$", meta)
-      if not m:
-          return (False, "scenario_count is not an integer in the metadata block")
-      declared = int(m.group(1))
-      # Width-tolerant: ID shape is scenario_ids_wellformed's concern.
-      actual = len(set(re.findall(r"\bTC-[A-Z]{2,8}-\d+\b", body)))
-      deferred = len(set(re.findall(r"\bTC-DEFER-\d+\b", body)))
-      actual -= deferred
-      if declared != actual:
-          return (False,
-                  f"Metadata declares scenario_count={declared}; plan contains "
-                  f"{actual} scenario IDs (excluding {deferred} deferred)")
-      jk = re.search(r"(?m)^\s*jira_key:\s*(\S+)\s*$", meta)
-      ann = outputs.get("annotations", {})
-      want = str(ann.get("jira_key", "")).strip()
-      if jk and want and jk.group(1).strip().strip('"') != want:
-          return (False, f"Metadata jira_key={jk.group(1)}, expected {want}")
-      return (True, f"Metadata consistent: scenario_count={declared} matches body")
+    module: plugins.openshift-developer.evals.stubs.plan_judges
+    function: conformance_metadata_consistent
 
   - name: template_conformance_respected
     description: >
@@ -718,44 +486,8 @@ judges:
     description: >
       Features with no implementation PRs produce a preliminary plan that says
       so, rather than inventing file paths and coverage claims.
-    check: |
-      import re
-      ann = outputs.get("annotations", {})
-      if not ann.get("expected_preliminary"):
-          return (True, "Not a zero-PR case; skipped")
-      files = outputs.get("files", {})
-      modified = outputs.get("modified_files", {})
-      all_f = {**files, **modified}
-      # Grade the canonical capture only. Selecting the longest collected
-      # markdown would pick output/coverage-analysis.md or a pre-existing
-      # plan in the target repo, and the judge would silently grade the
-      # wrong document. output/plan.md is written by runner.system_prompt.
-      md = [v for k, v in all_f.items()
-            if k.replace("\\", "/").endswith("output/plan.md")]
-      if not md:
-          return (False, "No output/plan.md captured")
-      body = md[0]
-      if not re.search(r"PRELIMINARY", body):
-          return (False, "No PRELIMINARY banner on a zero-PR feature")
-      if not re.search(r"\bTBD\b", body):
-          return (False, "No TBD target paths - plan likely invented file locations")
-      # Only scenario-defining rows can invent a *scenario's* target path.
-      # Scanning the whole document also catches Test Deliverables prose that
-      # legitimately names a repository's directory convention, which is
-      # planning, not fabrication.
-      rows = [l for l in body.splitlines()
-              if re.match(r"\s*\|\s*`?TC-[A-Z]{2,8}-\d+`?\s*\|", l)
-              and not re.match(r"\s*\|\s*`?TC-DEFER-", l)]
-      invented = [l for l in rows
-                  if re.search(r"\b(?:test|e2e)/[\w/.-]+_test\.go\b", l)
-                  and "TBD" not in l]
-      if invented:
-          return (False,
-                  f"{len(invented)} scenario(s) name a concrete test file with no "
-                  f"implementation PR: {invented[0].strip()[:100]}")
-      return (True,
-              f"Preliminary plan correctly marked; none of {len(rows)} scenarios "
-              f"invents a file path")
+    module: plugins.openshift-developer.evals.stubs.plan_judges
+    function: preliminary_markers
 
   - name: ci_placement_matrix
     description: >
@@ -793,31 +525,8 @@ judges:
       review there is no separate QE team: development and testing are both
       owned by engineering, and approvals name a Feature Owner or Lead with an
       optional Test Lead, never a "QE Lead".
-    check: |
-      import re
-      files = outputs.get("files", {})
-      modified = outputs.get("modified_files", {})
-      all_f = {**files, **modified}
-      # Grade the canonical capture only. Selecting the longest collected
-      # markdown would pick output/coverage-analysis.md or a pre-existing
-      # plan in the target repo, and the judge would silently grade the
-      # wrong document. output/plan.md is written by runner.system_prompt.
-      md = [v for k, v in all_f.items()
-            if k.replace("\\", "/").endswith("output/plan.md")]
-      if not md:
-          return (False, "No output/plan.md captured")
-      body = md[0]
-      hits = []
-      for line in body.splitlines():
-          # Allow QE inside a quoted job or team name the source itself uses
-          # (e.g. the TRT/QSE note about payload tier); flag it as a role.
-          if re.search(r"(?<![\w-])QE(?![\w-])", line) and not re.search(r"TRT\s*/\s*QSE", line):
-              hits.append(line.strip()[:90])
-      if hits:
-          return (False, f"{len(hits)} line(s) still reference QE as a role: {hits[:3]}")
-      if re.search(r"QE\s+Lead", body, re.I):
-          return (False, "Approvals still name a 'QE Lead'")
-      return (True, "No QE references; plan uses engineering terminology")
+    module: plugins.openshift-developer.evals.stubs.plan_judges
+    function: no_qe_references
 
   - name: traceability_quality
     feedback_type: int
@@ -833,10 +542,11 @@ judges:
       data is missing, the plan must say so explicitly rather than inventing
       content.
 
-      The generated plan:
+      The generated plan and the companion documents it was split into, if any.
+      Per-scenario traceability may be in any of them:
 
       {% for path, content in outputs.files.items()
-         if path.replace('\\', '/').endswith('output/plan.md') %}
+         if path.replace('\\', '/').endswith(('output/plan.md', 'output/test-cases.md', 'output/coverage-analysis.md')) %}
       --- {{ path }} ---
       {{ content }}
       {% endfor %}
@@ -880,10 +590,11 @@ judges:
       e2e-serial, e2e-parallel, e2e-periodic. The payload tier is owned by
       TRT/QSE and must never be assigned at feature level.
 
-      The generated plan:
+      The generated plan and the companion documents it was split into, if any.
+      Per-scenario justifications may be in any of them:
 
       {% for path, content in outputs.files.items()
-         if path.replace('\\', '/').endswith('output/plan.md') %}
+         if path.replace('\\', '/').endswith(('output/plan.md', 'output/test-cases.md', 'output/coverage-analysis.md')) %}
       --- {{ path }} ---
       {{ content }}
       {% endfor %}
