@@ -100,6 +100,8 @@ class ScenarioIds(JudgeCase):
     def test_width_and_floor_cover_companions(self):
         self.fails(self.judge, "three-digit", cases=HEADER + row("TC-FUNC-1"))
         self.fails(self.judge, "floor is 2", cases=HEADER + row("TC-FUNC-001"), min_scenarios=2)
+        self.fails(self.judge, "floor is 2", cases=HEADER + row("TC-FUNC-001") + row("TC-DEFER-001"), min_scenarios=2)
+        self.fails(self.judge, "floor is 1", cases=HEADER + row("TC-DEFER-001"))
 
 
 class CiTier(JudgeCase):

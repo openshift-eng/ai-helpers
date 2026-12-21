@@ -190,9 +190,10 @@ def scenario_ids_wellformed(outputs):
     if redefined:
         return (False, f"Duplicate scenario IDs: {redefined[:5]}")
     floor = outputs.get("annotations", {}).get("min_scenarios", 1)
-    if len(ids) < floor:
-        return (False, f"{len(ids)} scenarios, floor is {floor}")
-    return (True, f"{len(ids)} unique well-formed scenario IDs")
+    active = [i for i in ids if not deferred(i)]
+    if len(active) < floor:
+        return (False, f"{len(active)} scenarios, floor is {floor}")
+    return (True, f"{len(active)} unique well-formed scenario IDs")
 
 
 def ci_tier_assigned(outputs):
