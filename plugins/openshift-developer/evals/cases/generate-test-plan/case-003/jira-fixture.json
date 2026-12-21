@@ -1,0 +1,186 @@
+{
+  "snapshot": "Synthetic: hand-written for this eval, because the real issues are not public. Keys, links, target versions and pull requests follow public sources (this repository and the openshift/ovn-kubernetes pull requests). Descriptions, comments, dates and other fields are written for the eval and do not quote the real issues. The support case number is invented.",
+  "issues": {
+    "OCPBUGS-52409": {
+      "key": "OCPBUGS-52409",
+      "browse_url": "https://redhat.atlassian.net/browse/OCPBUGS-52409",
+      "summary": "[release-4.17] New connections time out under load when gateway router MAC bindings expire with interconnect",
+      "issue_type": "Bug",
+      "project": "OCPBUGS",
+      "status": "Closed",
+      "resolution": "Done-Errata",
+      "priority": "Critical",
+      "severity": "Critical",
+      "components": [
+        "Networking / ovn-kubernetes"
+      ],
+      "versions": [],
+      "fixVersions": [],
+      "target_version": "4.17.z",
+      "labels": [],
+      "created": "2025-03-05T15:40:00+00:00",
+      "updated": "2025-03-26T12:00:00+00:00",
+      "reporter": "bug-reporter",
+      "assignee": "bug-assignee",
+      "parent": null,
+      "subtasks": [],
+      "description": "This is a clone of issue OCPBUGS-49598. The following is the description of the original issue:\n\n----\n\n*Description of problem:*\n\nOn clusters that run OVN-Kubernetes with interconnect, new connections from pods to destinations outside the cluster intermittently hang or time out on some nodes. Established connections are not affected. Quiet nodes do not show the problem. It appears on nodes whose pods open many new connections, and it comes back every few minutes.\n\nThe gateway router (GR_<node>) is configured with dynamic_neigh_routers=true, so OVN resolves the MAC address of the router port on the join switch with ARP instead of installing a static entry. The learned MAC binding expires after mac_binding_age_threshold, 300 seconds. After it expires, the first packet of each new connection is sent to ovn-controller to resolve the address again. Those packets go through the default control plane protection (CoPP) meters, which allow 25 packets per second for ARP. When new connections arrive faster than that, the meter drops the excess and those connections stall until the binding is learned again.\n\n*Version-Release number of selected component (if applicable):*\n\nOVN-Kubernetes with interconnect (one zone per node)\n\n*How reproducible:*\n\nAlways, once the connection rate is high enough. Not reproducible with a single connection or with occasional requests.\n\n*Steps to Reproduce:*\n\n1. Create pods on one node that open new short-lived TCP connections to an external server, well above 25 new connections per second in total.\n2. Keep the load running for more than 300 seconds, so that the MAC binding for the join switch port expires at least once.\n3. Watch the connection errors in the clients and the drop counters of the arp and arp-resolve meters on the node.\n\n*Actual results:*\n\nAround each expiry a share of the new connections times out, and the meter drop counters increase.\n\n*Expected results:*\n\nNew connections keep succeeding for as long as the load runs. The gateway router does not need ARP to reach the join switch port.\n\n*Additional info:*\n\nReported through support case 00000000.\n",
+      "issue_links": [
+        {
+          "type": "clones",
+          "key": "OCPBUGS-51143"
+        },
+        {
+          "type": "blocks",
+          "key": "OCPBUGS-54633"
+        }
+      ],
+      "remote_links": [
+        {
+          "url": "https://github.com/openshift/ovn-kubernetes/pull/2476",
+          "title": "openshift/ovn-kubernetes#2476: [release-4.17] OCPBUGS-52409: Change dynamic_neigh_routers to false for the Interconnect topology."
+        }
+      ],
+      "comments": [
+        {
+          "id": "9000001",
+          "author": "bug-assignee",
+          "created": "2025-03-05T15:45:00+00:00",
+          "body": "Cherry-pick for 4.17: https://github.com/openshift/ovn-kubernetes/pull/2476"
+        },
+        {
+          "id": "9000002",
+          "author": "test-engineer",
+          "created": "2025-03-10T21:06:00+00:00",
+          "body": "4.19 and 4.18 have been verified."
+        }
+      ],
+      "changelog": []
+    },
+    "OCPBUGS-51143": {
+      "key": "OCPBUGS-51143",
+      "browse_url": "https://redhat.atlassian.net/browse/OCPBUGS-51143",
+      "summary": "[release-4.18] New connections time out under load when gateway router MAC bindings expire with interconnect",
+      "issue_type": "Bug",
+      "project": "OCPBUGS",
+      "status": "Closed",
+      "resolution": "Done-Errata",
+      "priority": "Critical",
+      "severity": "Critical",
+      "components": [
+        "Networking / ovn-kubernetes"
+      ],
+      "versions": [],
+      "fixVersions": [],
+      "target_version": "4.18.z",
+      "labels": [],
+      "created": "2025-02-21T12:00:00+00:00",
+      "updated": "2025-03-19T12:00:00+00:00",
+      "reporter": "bug-reporter",
+      "assignee": "bug-assignee",
+      "parent": null,
+      "subtasks": [],
+      "description": "This is a clone of issue OCPBUGS-49598. The following is the description of the original issue:\n\n----\n\n*Description of problem:*\n\nOn clusters that run OVN-Kubernetes with interconnect, new connections from pods to destinations outside the cluster intermittently hang or time out on some nodes. Established connections are not affected. Quiet nodes do not show the problem. It appears on nodes whose pods open many new connections, and it comes back every few minutes.\n\nThe gateway router (GR_<node>) is configured with dynamic_neigh_routers=true, so OVN resolves the MAC address of the router port on the join switch with ARP instead of installing a static entry. The learned MAC binding expires after mac_binding_age_threshold, 300 seconds. After it expires, the first packet of each new connection is sent to ovn-controller to resolve the address again. Those packets go through the default control plane protection (CoPP) meters, which allow 25 packets per second for ARP. When new connections arrive faster than that, the meter drops the excess and those connections stall until the binding is learned again.\n\n*Version-Release number of selected component (if applicable):*\n\nOVN-Kubernetes with interconnect (one zone per node)\n\n*How reproducible:*\n\nAlways, once the connection rate is high enough. Not reproducible with a single connection or with occasional requests.\n\n*Steps to Reproduce:*\n\n1. Create pods on one node that open new short-lived TCP connections to an external server, well above 25 new connections per second in total.\n2. Keep the load running for more than 300 seconds, so that the MAC binding for the join switch port expires at least once.\n3. Watch the connection errors in the clients and the drop counters of the arp and arp-resolve meters on the node.\n\n*Actual results:*\n\nAround each expiry a share of the new connections times out, and the meter drop counters increase.\n\n*Expected results:*\n\nNew connections keep succeeding for as long as the load runs. The gateway router does not need ARP to reach the join switch port.\n\n*Additional info:*\n\nReported through support case 00000000.\n",
+      "issue_links": [
+        {
+          "type": "clones",
+          "key": "OCPBUGS-49598"
+        },
+        {
+          "type": "is cloned by",
+          "key": "OCPBUGS-52409"
+        }
+      ],
+      "remote_links": [
+        {
+          "url": "https://github.com/openshift/ovn-kubernetes/pull/2470",
+          "title": "openshift/ovn-kubernetes#2470: [release-4.18] OCPBUGS-48710: DownStream Merge Sync from 4.19 [02-13-2025]"
+        }
+      ],
+      "comments": [],
+      "changelog": []
+    },
+    "OCPBUGS-49598": {
+      "key": "OCPBUGS-49598",
+      "browse_url": "https://redhat.atlassian.net/browse/OCPBUGS-49598",
+      "summary": "New connections time out under load when gateway router MAC bindings expire with interconnect",
+      "issue_type": "Bug",
+      "project": "OCPBUGS",
+      "status": "Closed",
+      "resolution": "Done-Errata",
+      "priority": "Critical",
+      "severity": "Critical",
+      "components": [
+        "Networking / ovn-kubernetes"
+      ],
+      "versions": [],
+      "fixVersions": [],
+      "target_version": "4.19.0",
+      "labels": [],
+      "created": "2025-01-31T12:00:00+00:00",
+      "updated": "2025-06-17T12:00:00+00:00",
+      "reporter": "bug-reporter",
+      "assignee": "bug-assignee",
+      "parent": null,
+      "subtasks": [],
+      "description": "*Description of problem:*\n\nOn clusters that run OVN-Kubernetes with interconnect, new connections from pods to destinations outside the cluster intermittently hang or time out on some nodes. Established connections are not affected. Quiet nodes do not show the problem. It appears on nodes whose pods open many new connections, and it comes back every few minutes.\n\nThe gateway router (GR_<node>) is configured with dynamic_neigh_routers=true, so OVN resolves the MAC address of the router port on the join switch with ARP instead of installing a static entry. The learned MAC binding expires after mac_binding_age_threshold, 300 seconds. After it expires, the first packet of each new connection is sent to ovn-controller to resolve the address again. Those packets go through the default control plane protection (CoPP) meters, which allow 25 packets per second for ARP. When new connections arrive faster than that, the meter drops the excess and those connections stall until the binding is learned again.\n\n*Version-Release number of selected component (if applicable):*\n\nOVN-Kubernetes with interconnect (one zone per node)\n\n*How reproducible:*\n\nAlways, once the connection rate is high enough. Not reproducible with a single connection or with occasional requests.\n\n*Steps to Reproduce:*\n\n1. Create pods on one node that open new short-lived TCP connections to an external server, well above 25 new connections per second in total.\n2. Keep the load running for more than 300 seconds, so that the MAC binding for the join switch port expires at least once.\n3. Watch the connection errors in the clients and the drop counters of the arp and arp-resolve meters on the node.\n\n*Actual results:*\n\nAround each expiry a share of the new connections times out, and the meter drop counters increase.\n\n*Expected results:*\n\nNew connections keep succeeding for as long as the load runs. The gateway router does not need ARP to reach the join switch port.\n\n*Additional info:*\n\nReported through support case 00000000.\n",
+      "issue_links": [
+        {
+          "type": "is cloned by",
+          "key": "OCPBUGS-51143"
+        }
+      ],
+      "remote_links": [
+        {
+          "url": "https://github.com/openshift/ovn-kubernetes/pull/2459",
+          "title": "openshift/ovn-kubernetes#2459: OCPBUGS-49598, OCPBUGS-49393: [DownstreamMerge] 13 feb 2025"
+        },
+        {
+          "url": "https://github.com/ovn-kubernetes/ovn-kubernetes/pull/5020",
+          "title": "ovn-kubernetes/ovn-kubernetes#5020: Change dynamic_neigh_routers to false for the Interconnect topology."
+        }
+      ],
+      "comments": [],
+      "changelog": []
+    },
+    "OCPBUGS-54633": {
+      "key": "OCPBUGS-54633",
+      "browse_url": "https://redhat.atlassian.net/browse/OCPBUGS-54633",
+      "summary": "[release-4.16] New connections time out under load when gateway router MAC bindings expire with interconnect",
+      "issue_type": "Bug",
+      "project": "OCPBUGS",
+      "status": "New",
+      "resolution": null,
+      "priority": "Critical",
+      "severity": "Critical",
+      "components": [
+        "Networking / ovn-kubernetes"
+      ],
+      "versions": [],
+      "fixVersions": [],
+      "target_version": "4.16.z",
+      "labels": [],
+      "created": "2025-04-04T17:40:00+00:00",
+      "updated": "2026-07-09T14:58:00+00:00",
+      "reporter": "bug-reporter",
+      "assignee": "bug-assignee",
+      "parent": null,
+      "subtasks": [],
+      "description": "This is a clone of issue OCPBUGS-52409. The following is the description of the original issue:\n\n----\n\n*Description of problem:*\n\nOn clusters that run OVN-Kubernetes with interconnect, new connections from pods to destinations outside the cluster intermittently hang or time out on some nodes. Established connections are not affected. Quiet nodes do not show the problem. It appears on nodes whose pods open many new connections, and it comes back every few minutes.\n\nThe gateway router (GR_<node>) is configured with dynamic_neigh_routers=true, so OVN resolves the MAC address of the router port on the join switch with ARP instead of installing a static entry. The learned MAC binding expires after mac_binding_age_threshold, 300 seconds. After it expires, the first packet of each new connection is sent to ovn-controller to resolve the address again. Those packets go through the default control plane protection (CoPP) meters, which allow 25 packets per second for ARP. When new connections arrive faster than that, the meter drops the excess and those connections stall until the binding is learned again.\n\n*Version-Release number of selected component (if applicable):*\n\nOVN-Kubernetes with interconnect (one zone per node)\n\n*How reproducible:*\n\nAlways, once the connection rate is high enough. Not reproducible with a single connection or with occasional requests.\n\n*Steps to Reproduce:*\n\n1. Create pods on one node that open new short-lived TCP connections to an external server, well above 25 new connections per second in total.\n2. Keep the load running for more than 300 seconds, so that the MAC binding for the join switch port expires at least once.\n3. Watch the connection errors in the clients and the drop counters of the arp and arp-resolve meters on the node.\n\n*Actual results:*\n\nAround each expiry a share of the new connections times out, and the meter drop counters increase.\n\n*Expected results:*\n\nNew connections keep succeeding for as long as the load runs. The gateway router does not need ARP to reach the join switch port.\n\n*Additional info:*\n\nReported through support case 00000000.\n",
+      "issue_links": [
+        {
+          "type": "is blocked by",
+          "key": "OCPBUGS-52409"
+        }
+      ],
+      "remote_links": [
+        {
+          "url": "https://github.com/openshift/ovn-kubernetes/pull/2500",
+          "title": "openshift/ovn-kubernetes#2500: OCPBUGS-54633: Change dynamic_neigh_routers to false for Interconnect topology"
+        }
+      ],
+      "comments": [],
+      "changelog": []
+    }
+  }
+}

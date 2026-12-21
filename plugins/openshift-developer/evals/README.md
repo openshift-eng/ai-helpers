@@ -183,15 +183,10 @@ Each `jira-fixture.json` is a snapshot of public issues as of the date the case
 was pinned: 2026-10-13 for case-001 and case-002, 2026-10-16 for case-004.
 Later status changes, comments, links and field edits are rolled back from the
 changelog, people are replaced by role names, and links to this repository are
-dropped because they lead to this eval. case-005 is synthetic.
+dropped because they lead to this eval.
 
-case-003 has no fixture yet, because its issues are not public. The stub cannot
-start without one, so the case fails. Until that is settled the eval stays out of
-`evals.yaml`. Run the other cases with:
-
-```text
-/eval-run --config plugins/openshift-developer/evals/eval-generate-test-plan.yaml --cases case-001 case-002 case-004 case-005
-```
+case-003 and case-005 are synthetic. The real issues of case-003 are not public,
+so its fixture is written from public pull requests and the case's annotations.
 
 `runner.plugin_dirs` lists every dependency of `openshift-developer`. When one
 is missing, Claude Code disables the plugin and the skill under test never
