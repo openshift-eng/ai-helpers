@@ -1,0 +1,255 @@
+{
+  "snapshot": "OCPSTRAT-3154 as of 2026-10-13T12:00:00Z. People are anonymized. Links to non-public issues, links to this repository, and the linked issues' own further links are omitted. Changelogs list status changes only.",
+  "issues": {
+    "OCPSTRAT-3154": {
+      "key": "OCPSTRAT-3154",
+      "browse_url": "https://redhat.atlassian.net/browse/OCPSTRAT-3154",
+      "summary": "runc deprecation warning in 5.0 for cluster upgrading from 4.22",
+      "issue_type": "Feature",
+      "project": "OCPSTRAT",
+      "status": "Release Pending",
+      "resolution": null,
+      "priority": "Critical",
+      "components": [
+        "Node"
+      ],
+      "versions": [],
+      "fixVersions": [
+        "openshift-5.0"
+      ],
+      "labels": [
+        "Node-5.0-plan",
+        "ocp5-committed"
+      ],
+      "created": "2026-04-16T20:09:05+00:00",
+      "updated": "2026-10-07T06:24:51+00:00",
+      "reporter": "reporter",
+      "assignee": "assignee",
+      "parent": null,
+      "subtasks": [],
+      "description": "code in MCO that handles the upgrade from 9.->10 blocking the upgrade.\n\nupgrade warning (at info level) will happen ideally 4.21->4.22 as well as 4.22->5.0\n\nh2. Feature Quality Status\n\n\\_Provide the following quality information and update weekly after 5.0 stabilization starts:\\_\n\n||Estimated number of e2e/integration tests||3 e2e tests (0 integration - N/A, per enhancement Test Plan)||\n|% e2e/integration tests attempted|100%|\n|% e2e/integration tests passing|Historically 1/3 (33%) passing prior to a test refinement merged 2026-08-11 (origin#31433) that corrected the wait-condition logic for the osImageStream runc-block test. As of 2026-08-12: checked periodic runs (AWS/Azure/Metal disruptive-longrunning-techpreview) are still resolving to nightly payload 5.0.0-0.nightly-2026-08-11-014409, built ~16h _before_ the fix merged (2026-08-11 17:47 UTC) - so they still reproduce the pre-fix failure (\"client rate limiter Wait returned an error: context deadline exceeded\"). No periodic run has tested a post-fix payload yet; newer nightlies built since the merge have been Rejected for unrelated reasons. Expect 3/3 (100%) once a periodic run picks up an accepted nightly built after 2026-08-11 17:47 UTC (AWS job next runs ~2026-08-13; Azure/Metal ~2026-08-19).|\n|% e2e/integration tests blocked by feature not delivered|0% - both guard implementations (OSImageStream via machine-config-operator#5891, OSImageURL via machine-config-operator#6238) are merged|\n|% e2e/integration tests blocked by bugs|0%|\n|% tests automated and run in CI|100% - all 3 scenarios run automatically via the periodic nightly-5.0-e2e-\\*-disruptive-longrunning-techpreview jobs (AWS/Azure/GCP/Metal/vSphere)|\n|Are CI configuration changes required for this feature (yes/no)|Yes - the pre-existing \"RHCOS 9 + runc\" regression job family (e2e-*-ovn-runc, fresh 5.0 install validating the still-supported runc runtime) needed pinning to OS_IMAGE_STREAM: rhel-9, since 5.0 defaults to RHCOS 10 which does not support runc|\n|If changes required, are they complete (yes/no)|Yes - merged via openshift/release#80681 (2026-06-19)|\n|Target date for completion of quality/testing activities|Implementation + e2e automation complete as of 2026-08-11; confirming 100% pass rate is pending a periodic run against a post-fix nightly payload (none accepted/tested yet as of 2026-08-12)|",
+      "issue_links": [
+        {
+          "type": "is related to",
+          "key": "OCPSTRAT-3049"
+        }
+      ],
+      "remote_links": [
+        {
+          "url": "https://github.com/openshift/release/pull/74927",
+          "title": "openshift/release#74927: [OCPNODE-4067] Add rhcos10 + runc job"
+        },
+        {
+          "url": "https://github.com/openshift/cincinnati-graph-data/pull/9161",
+          "title": "openshift/cincinnati-graph-data#9161: OCPNODE-4383: WIP: 4.22: require admin ack from 4.21 to 4.22 if runc is present"
+        },
+        {
+          "url": "https://github.com/openshift/machine-config-operator/pull/5874",
+          "title": "openshift/machine-config-operator#5874: OCPNODE-4382: prom rules: add alert for nodes using runc"
+        },
+        {
+          "url": "https://github.com/openshift/origin/pull/31257",
+          "title": "openshift/origin#31257: OCPNODE-4567: Adding e2e test case for runc deprecation"
+        },
+        {
+          "url": "https://github.com/openshift/origin/pull/31393",
+          "title": "openshift/origin#31393: OCPNODE-4494: e2e test case for RHCOS upgrade from 9 → 10"
+        }
+      ],
+      "comments": [
+        {
+          "id": "16748345",
+          "author": "contributor-1",
+          "created": "2026-04-21T02:15:13+00:00",
+          "body": "Added this as a release blocker as this impacts upgrades (and also because runc goes away with RHCOS 10).\nCC [contributor-2] [contributor-3] "
+        },
+        {
+          "id": "17156400",
+          "author": "contributor-4",
+          "created": "2026-06-02T13:54:51+00:00",
+          "body": "Status Update — 2026-06-02\n\nOverall: In Progress — core upgrade blocking mechanism is in code review; testing and documentation are early stage.\n\nThe upgrade blocking implementation ([OCPNODE-4443|https://redhat.atlassian.net/browse/OCPNODE-4443]) is the most advanced item and is currently under code review. Two testing efforts are in progress: manual test case creation ([OCPNODE-4531|https://redhat.atlassian.net/browse/OCPNODE-4531]) and upgrade test suites for RHCOS 9→10 with both runc and crun ([OCPNODE-4494|https://redhat.atlassian.net/browse/OCPNODE-4494]). Four additional stories remain in the backlog covering the osImageURL upgrade block, CI investigation, and e2e/pre-merge testing. Documentation ([OSDOCS-19155|https://redhat.atlassian.net/browse/OSDOCS-19155]) has no child work items created yet."
+        },
+        {
+          "id": "17210043",
+          "author": "contributor-4",
+          "created": "2026-06-08T17:15:50+00:00",
+          "body": "**Status update (2026-06-08):**\n\nThe core upgrade blocking mechanism for RHCOS 9 → RHCOS 10 when runc is in use ([OCPNODE-4443|https://redhat.atlassian.net/browse/OCPNODE-4443]) is in code review. PR [https://github.com/openshift/machine-config-operator/pull/5891|https://github.com/openshift/machine-config-operator/pull/5891] is approved by mco-reviewer-2; the failing test case mco-reviewer-1 raised has been addressed, and the test engineer is now working on the e2e test mco-reviewer-1 requested before granting lgtm. A second block based on osImageURL ([OCPNODE-4518|https://redhat.atlassian.net/browse/OCPNODE-4518]) is next. Test suites covering both runc and crun upgrade paths are being built in parallel, and manual use case validation and pre-merge testing are in progress. CI e2e automation is not yet started.\n\nOverall: implementation is in review pending e2e test completion for final lgtm, testing is in progress."
+        },
+        {
+          "id": "17376296",
+          "author": "contributor-4",
+          "created": "2026-06-24T12:30:49+00:00",
+          "body": "**2026-06-24**\n\n**Status:**  🟢 On Track\n\n**Achievements:**\n- Core upgrade blocking PR [https://github.com/openshift/machine-config-operator/pull/5891|https://github.com/openshift/machine-config-operator/pull/5891] ([OCPNODE-4443|https://redhat.atlassian.net/browse/OCPNODE-4443]) received lgtm from mco-reviewer-1 on June 18. The blocking test-fix dependency ([https://github.com/openshift/machine-config-operator/pull/6055|https://github.com/openshift/machine-config-operator/pull/6055]) merged on June 22.\n- E2e test automation for the RHCOS 9-to-10 upgrade guard ([OCPNODE-4494|https://redhat.atlassian.net/browse/OCPNODE-4494]) has been locally validated and a PR raised for review. Usecase 3 automation ([OCPNODE-4567|https://redhat.atlassian.net/browse/OCPNODE-4567]) also has a PR ready for review.\n- Manual upgrade test case validation ([OCPNODE-4531|https://redhat.atlassian.net/browse/OCPNODE-4531]) is continuing.\n\n**Blockers/Risks:**\n- PR #5891 CI is still failing after retests on June 23-24, despite the test-fix PR merging. Investigating remaining failures.\n\n**Next steps:**\n- Resolve CI failures and merge PR #5891.\n- Get test automation PRs reviewed and merged.\n- Begin work on osImageURL upgrade block ([OCPNODE-4518|https://redhat.atlassian.net/browse/OCPNODE-4518]) and CI job investigation ([OCPNODE-4517|https://redhat.atlassian.net/browse/OCPNODE-4517])."
+        },
+        {
+          "id": "17438220",
+          "author": "contributor-4",
+          "created": "2026-06-30T09:42:30+00:00",
+          "body": "**2026-06-30**\n\n**Status:** 🟢 On Track\n\n**Achievements:**\n- Core implementation PR openshift/machine-config-operator#5891 ([OCPNODE-4443|https://redhat.atlassian.net/browse/OCPNODE-4443]) merged — runc upgradeable guard now blocks upgrades on RHEL 10 streams\n- PR for [OCPNODE-4518|https://redhat.atlassian.net/browse/OCPNODE-4518] (block osImageURL upgrade from RHCOS 9 to RHCOS 10 when runc is in use) is ready for review\n- Discussed osImageURL handling approach with an MCO maintainer ([internal chat thread])\n- E2E test suite for the RHCOS 9-to-10 upgrade block created and locally validated ([OCPNODE-4494|https://redhat.atlassian.net/browse/OCPNODE-4494]); PR under review\n- Automation for use case 3 (RHCOS 9 with default crun) PR raised and ready for review ([OCPNODE-4567|https://redhat.atlassian.net/browse/OCPNODE-4567])\n- Manual test case execution for upgrade scenarios completed ([OCPNODE-4531|https://redhat.atlassian.net/browse/OCPNODE-4531])\n\n**Blockers/Risks:**\n- None\n\n**Next steps:**\n- Merge [OCPNODE-4518|https://redhat.atlassian.net/browse/OCPNODE-4518], e2e, and automation test PRs\n- Show failing status in ContainerRuntimeConfig when setting runc ([OCPNODE-4605|https://redhat.atlassian.net/browse/OCPNODE-4605])\n- Investigate runc CI job and identify additional implementation needs ([OCPNODE-4517|https://redhat.atlassian.net/browse/OCPNODE-4517])"
+        },
+        {
+          "id": "17513828",
+          "author": "contributor-4",
+          "created": "2026-07-07T12:10:47+00:00",
+          "body": "**2026-07-07**\n\n**Status:** 🟢 On Track\n\n**Achievements:**\n- Core upgrade guard ([OCPNODE-4443|https://redhat.atlassian.net/browse/OCPNODE-4443]) merged in openshift/machine-config-operator#5891 — runc upgradeable guard is now in the payload\n- osImageURL upgrade block ([OCPNODE-4518|https://redhat.atlassian.net/browse/OCPNODE-4518]) PR [https://github.com/openshift/machine-config-operator/pull/6238|https://github.com/openshift/machine-config-operator/pull/6238] is in active code review. mco-reviewer-3 provided design feedback on July 6 — concerns about the caching mechanism, lack of unit tests for the new osimagestream parsing path, and whether the OS Image Stream logic should move into the MCC controller. He is exploring an alternative approach to simplify the change; will fall back to the current implementation if the refactor is too complex before 5.0 GA.\n- E2E test automation ([OCPNODE-4494|https://redhat.atlassian.net/browse/OCPNODE-4494]) and use case 3 automation ([OCPNODE-4567|https://redhat.atlassian.net/browse/OCPNODE-4567]) PRs continue through review\n\n**Blockers/Risks:**\n- [OCPNODE-4518|https://redhat.atlassian.net/browse/OCPNODE-4518] design may need rework depending on mco-reviewer-3 investigation into moving OS Image Stream logic to the MCC controller\n\n**Next steps:**\n- Resolve [OCPNODE-4518|https://redhat.atlassian.net/browse/OCPNODE-4518] design direction and land the PR\n- Land test automation PRs ([OCPNODE-4494|https://redhat.atlassian.net/browse/OCPNODE-4494], [OCPNODE-4567|https://redhat.atlassian.net/browse/OCPNODE-4567])\n- Show failing status in ContainerRuntimeConfig when setting runc ([OCPNODE-4605|https://redhat.atlassian.net/browse/OCPNODE-4605])\n- Investigate runc CI job for additional needs ([OCPNODE-4517|https://redhat.atlassian.net/browse/OCPNODE-4517])"
+        },
+        {
+          "id": "17585762",
+          "author": "contributor-4",
+          "created": "2026-07-14T13:30:40+00:00",
+          "body": "**2026-07-14**\n\n**Status:** 🟢 On Track\n\n**Achievements:**\n- [OCPNODE-4518|https://redhat.atlassian.net/browse/OCPNODE-4518] design direction resolved — mco-reviewer-3 took on the refactoring approach to move OSImageStream sync logic into the MCC controller. Refactoring PR [https://github.com/openshift/machine-config-operator/pull/6278|https://github.com/openshift/machine-config-operator/pull/6278] is approved by mco-reviewer-2, CI pipeline running today. The original PR [https://github.com/openshift/machine-config-operator/pull/6238|https://github.com/openshift/machine-config-operator/pull/6238] will be rebased on top once the refactor lands.\n- E2E test automation ([OCPNODE-4494|https://redhat.atlassian.net/browse/OCPNODE-4494]) and use case 3 automation ([OCPNODE-4567|https://redhat.atlassian.net/browse/OCPNODE-4567]) PRs continue through review\n\n**Blockers/Risks:**\n- PR #6278 CI had failures on July 13; pipeline retriggered today — needs to pass for the osImageURL block work to proceed\n\n**Next steps:**\n- Land refactoring PR #6278 and rebase/merge the osImageURL upgrade block PR #6238 ([OCPNODE-4518|https://redhat.atlassian.net/browse/OCPNODE-4518])\n- Land test automation PRs ([OCPNODE-4494|https://redhat.atlassian.net/browse/OCPNODE-4494], [OCPNODE-4567|https://redhat.atlassian.net/browse/OCPNODE-4567])\n- Show failing status in ContainerRuntimeConfig when setting runc ([OCPNODE-4605|https://redhat.atlassian.net/browse/OCPNODE-4605])"
+        },
+        {
+          "id": "17589505",
+          "author": "contributor-5",
+          "created": "2026-07-14T16:21:42+00:00",
+          "body": "[contributor-4] Great update, thank you!"
+        },
+        {
+          "id": "17614185",
+          "author": "contributor-6",
+          "created": "2026-07-16T08:05:05+00:00",
+          "body": "h3. *Testing update for OCPSTRAT-3154 / OCPNODE-4013:*\n\n*Done**_:_*\n\n* 21-case test matrix + design docs (runc/crun × RHCOS 9/10)\n* Manual validation: UC6A (runc guard blocks {{rhel-10}}), recovery, optional crun path; UC5/UC14 (crun 9→10 succeeds)\n* Automation merged for e2e test case  runc Upgrade case\n [https://github.com/openshift/origin/pull/31266|https://github.com/openshift/origin/pull/31266|smart-link] \n* Openshift release job for 5.0 Fresh cluster Installation with RHCOS 9 and runc as default _runtime.\n\n*In progress:*\n\n* UC5/UC14 crun happy-path e2e — coded on {{rhcos-upgrade}}, PR under review: [https://github.com/openshift/origin/pull/31393|https://github.com/openshift/origin/pull/31393|smart-link]  \n\n*Remaining*_:_\n\n* Testing the implementaion of PR: [https://github.com/openshift/machine-config-operator/pull/6238|https://github.com/openshift/machine-config-operator/pull/6238|smart-link]  "
+        },
+        {
+          "id": "17661819",
+          "author": "contributor-4",
+          "created": "2026-07-20T20:41:51+00:00",
+          "body": "**2026-07-20**\n\n**Status:** 🟡 At Risk\n\n**Achievements:**\n- First e2e test for RHCOS 9→10 runc upgrade blocking merged ([https://github.com/openshift/origin/pull/31266|https://github.com/openshift/origin/pull/31266])\n- Second e2e test (RHCOS 9→10 upgrade path) raised and under review ([https://github.com/openshift/origin/pull/31393|https://github.com/openshift/origin/pull/31393])\n\n**Blockers/Risks:**\n- Main MCO implementation PR ([https://github.com/openshift/machine-config-operator/pull/6238|https://github.com/openshift/machine-config-operator/pull/6238]) is undergoing a significant refactor based on review feedback — code is being restructured to move logic to the MCC with caching. PR has been inactive since July 6\n- [OCPNODE-4605|https://redhat.atlassian.net/browse/OCPNODE-4605] (ContainerRuntimeConfig failing status for runc) has not started yet\n\n**Next steps:**\n- Complete the MCO implementation refactor and get PR 6238 through review\n- Land test case 2 once reviewed and CI passes ([https://github.com/openshift/origin/pull/31393|https://github.com/openshift/origin/pull/31393])"
+        },
+        {
+          "id": "17738704",
+          "author": "contributor-4",
+          "created": "2026-07-27T16:22:59+00:00",
+          "body": "**2026-07-27**\n\n**Status:** 🟢 On Track\n\n**Achievements:**\n- e2e test for RHCOS 9 → 10 upgrade merged ([https://github.com/openshift/origin/pull/31393|https://github.com/openshift/origin/pull/31393])\n- Runc deprecation e2e test approved and CI green, ready to merge ([https://github.com/openshift/origin/pull/31257|https://github.com/openshift/origin/pull/31257])\n- Runc block on RHEL 10 e2e test PR raised, CI running ([https://github.com/openshift/origin/pull/31433|https://github.com/openshift/origin/pull/31433])\n\n**Blockers/Risks:**\n- None\n\n**Next steps:**\n- Merge runc deprecation e2e PR\n- Review and land runc block e2e PR once CI passes"
+        },
+        {
+          "id": "17850328",
+          "author": "contributor-4",
+          "created": "2026-08-04T11:43:49+00:00",
+          "body": "**2026-08-04**\n\n**Status:** 🟢 On Track\n\n**Achievements:**\n- Development is complete\n- Enhancement proposal PR raised and under review: [https://github.com/openshift/enhancements/pull/2071|https://github.com/openshift/enhancements/pull/2071]\n- E2e test PR for blocking runc on RHEL 10 via OSImageURL stream class inspection has been submitted ([OCPNODE-4623|https://redhat.atlassian.net/browse/OCPNODE-4623])\n\n**Blockers/Risks:**\n- Enhancement PR awaiting review — no review decision yet\n\n**Next steps:**\n- Land the enhancement proposal PR\n- Complete e2e test review and merge"
+        }
+      ],
+      "changelog": [
+        {
+          "created": "2026-05-11T12:29:46+00:00",
+          "author": "contributor",
+          "items": [
+            {
+              "field": "status",
+              "from": "New",
+              "to": "In Progress"
+            }
+          ]
+        },
+        {
+          "created": "2026-09-16T13:01:49+00:00",
+          "author": "contributor",
+          "items": [
+            {
+              "field": "status",
+              "from": "In Progress",
+              "to": "Release Pending"
+            }
+          ]
+        }
+      ],
+      "target_version": "openshift-5.0"
+    },
+    "OCPSTRAT-3049": {
+      "key": "OCPSTRAT-3049",
+      "browse_url": "https://redhat.atlassian.net/browse/OCPSTRAT-3049",
+      "summary": "Deprecate RHCOS 9 in OpenShift 5.0",
+      "issue_type": "Feature",
+      "project": "OCPSTRAT",
+      "status": "In Progress",
+      "resolution": null,
+      "priority": "Major",
+      "components": [
+        "RHCOS"
+      ],
+      "versions": [],
+      "fixVersions": [],
+      "labels": [
+        "no_core_payload"
+      ],
+      "created": "2026-03-26T00:50:03+00:00",
+      "updated": "2026-09-27T13:06:59+00:00",
+      "reporter": "reporter",
+      "assignee": "assignee",
+      "parent": null,
+      "subtasks": [],
+      "description": "h3. *Feature Overview (aka. Goal Summary)*  \n\n_An elevator pitch (value statement) that describes the Feature in a clear, concise way._  {color:#0747a6}_Complete during New status._{color}\n\nAnnounce / publish deprecation of RHCOS 9 in OpenShift 5.0.\n\nh3. *Goals (aka. expected user outcomes)*\n\n_The observable functionality that the user now has as a result of receiving this feature. Include the anticipated primary user type/persona and which existing features, if any, will be expanded._ {color:#0747a6}_Complete during New status._{color}\n\nPublish a comprehensive deprecation notice with OCP 5.0 release that provides users sufficient visibility and upgrade guidance for moving from RHCOS9 to RHCOS10 when they upgrade to OpenShift 5.3+.\n\n* Published in product documentation including OCP 5.x release notes\n* Announced via (where applicable): \n** Release announcement blog post\n** Developer newsletter\n** In-product notifications (where applicable)\n** Visual indicators in UI (where applicable)\n** Indicators in CLI (where applicable)\n\nh3. *Requirements (aka. Acceptance Criteria):*\n\n_A list of specific needs or objectives that a feature must deliver in order to be considered complete.  Be sure to include nonfunctional requirements such as security, reliability, performance, maintainability, scalability, usability, etc._  {color:#0747a6}_Initial completion during Refinement status._{color}\n\n* Agreed upon deprecation/removal plan prior to OpenShift 5 release [agreed to on 25-March-2026]\n* Deprecation warnings logged when deprecated features are used (where applicable)\n* Warnings include deprecation details and migration guidance link (where applicable)\n* Optional configuration flag to fail on deprecated usage (for testing)\n* Telemetry to track deprecated RHCOS9 usage in OpenShift 5.0-5.2\n* OpenShift 5.3+ will not allow for RHCOS9 usage\n\n*_Anyone reviewing this Feature needs to know which deployment configurations that the Feature will apply to (or not) once it's been completed.  Describe specific needs (or indicate N/A) for each of the following deployment scenarios. For specific configurations that are out-of-scope for a given release, ensure you provide the OCPSTRAT (for the future to be supported configuration) as well._*\n\n|*Deployment considerations*|*List applicable specific needs (N/A = not applicable)*|\n|Self-managed, managed, or both| |\n|Classic (standalone cluster)| |\n|Hosted control planes| |\n|Multi node, Compact (three node), or Single node (SNO), or all| |\n|Connected / Restricted Network| |\n|Architectures, e.g. x86_x64, ARM (aarch64), IBM Power (ppc64le), and IBM Z (s390x)| |\n|Operator compatibility| |\n|Backport needed (list applicable versions)| |\n|UI need (e.g. OpenShift Console, dynamic plugin, OCM)| |\n|Other (please specify)| |\n\nh3. *Use Cases (Optional):*\n\n_Include use case diagrams, main success scenarios, alternative flow scenarios._  {color:#0747a6}_Initial completion during Refinement status._{color}\n\n<your text here>\n\nh3. *Questions to Answer (Optional):*\n\n_Include a list of refinement / architectural questions that may need to be answered before coding can begin._  {color:#0747a6}_Initial completion during Refinement status._{color}\n\n<your text here>\n\nh3. *Out of Scope*\n\n_High-level list of items that are out of scope._  {color:#0747a6}_Initial completion during Refinement status._{color}\n\n<your text here>\n\nh3. *Background*\n\n_Provide any additional context is needed to frame the feature._  {color:#0747a6}_Initial completion during Refinement status._{color}\n\n* RHCOS9 has been supported in OpenShift 4 since OpenShift 4.13.\n* RHCOS9 usage with OpenShift 5.0-5.2 through upgrades from OpenShift 4.x.\n* OpenShift 5.3 will not include support for RHCOS9 and only will support RHCOS10 for new deployments and upgrades from previous OpenShift 5 releases.\n\nh3. *Customer Considerations*\n\n_Provide any additional customer-specific considerations that must be made when designing and delivering the Feature._  {color:#0747a6}_Initial completion during Refinement status._{color}\n\n<your text here>\n\nh3. *Documentation Considerations*\n\n_Provide information that needs to be considered and planned so that documentation will meet customer needs.  If the feature extends existing functionality, provide a link to its current documentation._ {color:#0747a6}_Initial completion during Refinement status._{color}\n\n<your text here>\n\nh3. *Interoperability Considerations*\n\n_Which other projects, including ROSA/OSD/ARO, and versions in our portfolio does this feature impact?  What interoperability test scenarios should be factored by the layered products?_  {color:#0747a6}_Initial completion during Refinement status._{color}\n\n<your text here>\n\nh2. Feature Quality Status\n\n_Provide the following quality information and update weekly after 5.0 stabilization starts:_\n\n|Estimated number of e2e/integration tests| |\n|% e2e/integration tests attempted| |\n|% e2e/integration tests passing| |\n|% e2e/integration tests blocked by feature not delivered| |\n|% e2e/integration tests blocked by bugs| |\n|% tests automated and run in CI| |\n|Are CI configuration changes required for this feature (yes/no)| |\n|If changes required, are they complete (yes/no)| |\n|Target date for completion of quality/testing activities| |",
+      "issue_links": [
+        {
+          "type": "relates to",
+          "key": "OCPSTRAT-3154"
+        }
+      ],
+      "remote_links": [
+        {
+          "url": "https://github.com/openshift/machine-config-operator/pull/6593",
+          "title": "openshift/machine-config-operator#6593: OCPBUGS-128406: Add RHCOS9Deprecated alert for nodes running deprecated RHCOS 9"
+        }
+      ],
+      "comments": [
+        {
+          "id": "16743524",
+          "author": "contributor-7",
+          "created": "2026-04-20T14:46:42+00:00",
+          "body": "RunC support will be removed from OCP when customer will move to RHEL 10 as support \n\n* Deprecation in 4.22 : ​​[https://redhat.atlassian.net/browse/OCPSTRAT-3151|https://redhat.atlassian.net/browse/OCPSTRAT-3151|smart-link] \n* Warning in 5.0 -> [https://redhat.atlassian.net/browse/OCPSTRAT-3154|https://redhat.atlassian.net/browse/OCPSTRAT-3154|smart-link]\n* Removal in 5.3 → feature to be created   "
+        },
+        {
+          "id": "16748387",
+          "author": "contributor-1",
+          "created": "2026-04-21T02:25:30+00:00",
+          "body": "Note: Deprecation (and removal) of RHCOS 9 in OpenShift 5.0 also forces deprecation (and removal of) runc (OCPSTRAT-3154) and iptables (OCPSTRAT-940).\n\nCC [contributor-2] [contributor-3] "
+        },
+        {
+          "id": "17782521",
+          "author": "contributor-8",
+          "created": "2026-07-30T00:13:00+00:00",
+          "body": "As an update from the CoreOS perspective, there is no engineering effort required from our end for 5.0. We will continue supporting RHCOS9 until 5.2 via the OSStreams feature [https://redhat.atlassian.net/browse/OCPSTRAT-1150|https://redhat.atlassian.net/browse/OCPSTRAT-1150|smart-link]. A deprecation notice should be good to go out after other attached features are completed."
+        },
+        {
+          "id": "18623548",
+          "author": "contributor-9",
+          "created": "2026-09-24T21:58:11+00:00",
+          "body": "[contributor-10] this is primarily documentation. RHCOS 9 will not be deprecated in 5.0 but we are announcing that it will be as of 5.3. Could you update the status of docs?"
+        },
+        {
+          "id": "18623555",
+          "author": "contributor-9",
+          "created": "2026-09-24T21:59:00+00:00",
+          "body": "[contributor-11] are you able to advise on whom we can reach out to for in-product notices, the UI, and the CLI?"
+        },
+        {
+          "id": "18638533",
+          "author": "contributor-1",
+          "created": "2026-09-25T20:02:49+00:00",
+          "body": "[contributor-9] If we want to remove RHCOS 9 from OpenShift 5.3, we do need to announce deprecation in OpenShift 5.0 (Note: deprecation still means it is supported, but not recommended for new installs)."
+        },
+        {
+          "id": "18638755",
+          "author": "contributor-9",
+          "created": "2026-09-25T20:33:00+00:00",
+          "body": "[contributor-1] yes, I understand. I was communicating to the doc contact that we would need to announce that it will be 5.3 in the 5.0 docs. We are discussing status in Slack."
+        }
+      ],
+      "changelog": [
+        {
+          "created": "2026-06-17T15:23:48+00:00",
+          "author": "contributor",
+          "items": [
+            {
+              "field": "status",
+              "from": "New",
+              "to": "In Progress"
+            }
+          ]
+        }
+      ],
+      "target_version": "openshift-5.0"
+    }
+  }
+}

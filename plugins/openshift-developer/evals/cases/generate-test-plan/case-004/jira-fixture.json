@@ -1,0 +1,155 @@
+{
+  "snapshot": "OCPSTRAT-3851 as of 2026-10-16T12:00:00Z, before any implementation PR existed. People are anonymized. Links to non-public issues are omitted, and so are the links of HPSTRAT-124 (the parent), which belong to other features.",
+  "issues": {
+    "OCPSTRAT-3851": {
+      "key": "OCPSTRAT-3851",
+      "browse_url": "https://redhat.atlassian.net/browse/OCPSTRAT-3851",
+      "summary": "RHBoK (Kueue) — Support priority-boost annotation",
+      "issue_type": "Feature",
+      "project": "OCPSTRAT",
+      "status": "New",
+      "resolution": null,
+      "priority": "Normal",
+      "components": [
+        "ai-ml-workloads",
+        "Kueue"
+      ],
+      "versions": [],
+      "fixVersions": [],
+      "labels": [
+        "Kueue",
+        "Kueue-1.6"
+      ],
+      "created": "2026-10-01T13:44:06+00:00",
+      "updated": "2026-10-14T20:45:26+00:00",
+      "reporter": "feature-reporter",
+      "assignee": "feature-owner",
+      "parent": {
+        "key": "HPSTRAT-124",
+        "summary": "Enable AI Workloads for OpenShift",
+        "issue_type": "Outcome",
+        "status": "In Progress"
+      },
+      "subtasks": [],
+      "description": "h2. Goal\n\nEnable the upstream Kueue {{kueue.x-k8s.io/priority-boost}} annotation in RHBoK so workloads' effective priority can be adjusted after submission without delete/resubmit, supporting starvation-prevention and GPUaaS multi-tenant fairness policies.\n\nh2. Background\n\nSource RFE: [RFE-9835|https://redhat.atlassian.net/browse/RFE-9835]\n\nUpstream Kueue v0.17 introduced the {{kueue.x-k8s.io/priority-boost}} annotation ([release notes|https://github.com/kubernetes-sigs/kueue/releases/tag/v0.17.0], [docs|https://kueue.sigs.k8s.io/docs/reference/labels-and-annotations/]), which allows external controllers or users to adjust a workload's effective priority after submission:\n\n{noformat}effectivePriority = workloadPriority + priorityBoost{noformat}\n\nIn v0.18, an [example priority booster controller|https://github.com/kubernetes-sigs/kueue/releases/tag/v0.18.0] was added that uses this annotation for time sharing between same-priority workloads. The annotation remains behind an *alpha* feature gate and is *not* enabled in current RHBoK builds even when the operand is newer than 0.16.\n\nClarified on the RFE: the ask is *annotation / feature-gate support*, not shipping the upstream example priority-booster controller (that remains out of scope for RHBoK).\n\nRelated: [openshift/kueue-operator#2529|https://github.com/openshift/kueue-operator/issues/2529]\n\nh2. Customer Impact\n\n* Multi-tenant GPU sharing (GPUaaS) platforms where continuous high-priority submissions can starve lower-priority work indefinitely (Kueue has no built-in priority aging or max-wait guarantees)\n* Teams that need to manually elevate a stuck workload without disruptive delete/resubmit (which loses queue position)\n* Platform builders implementing external starvation-prevention / priority-aging controllers on top of Kueue\n\nh2. Acceptance Criteria\n\n* [ ] RHBoK exposes / enables the upstream feature gate required for {{kueue.x-k8s.io/priority-boost}}\n* [ ] Annotation is honored so {{effectivePriority = workloadPriority + priorityBoost}}\n* [ ] Example priority-booster controller is *not* shipped as part of RHBoK\n* [ ] Alpha / Tech Preview support level and configuration prerequisites are documented in RHBoK release notes\n* [ ] Productization scope clarified if the gate remains alpha upstream\n\nh2. Technical Approach\n\n_To be refined — see_ {{rfe-strat-refine}} skill.\n\nRecommended path:\n\n# Confirm which upstream feature gate / operand version is required for {{priority-boost}}\n# Expose or enable the gate in the RHBoK Kueue operator configuration surface\n# Validate annotation behavior (manual boost and external-controller boost) against upstream\n# Document Alpha/Tech Preview boundaries; explicitly exclude the example controller from the product\n\nh2. Dependencies\n\n* Upstream: Kueue v0.17+ ({{priority-boost}} annotation); alpha feature gate still not productized in RHBoK 1.4\n* Engineering: [openshift/kueue-operator#2529|https://github.com/openshift/kueue-operator/issues/2529]\n* Out of scope: upstream example priority-booster controller",
+      "issue_links": [
+        {
+          "type": "relates to",
+          "key": "RFE-9835"
+        }
+      ],
+      "remote_links": [],
+      "comments": [],
+      "changelog": [
+        {
+          "created": "2026-10-14T20:45:26+00:00",
+          "author": "feature-owner",
+          "items": [
+            {
+              "field": "labels",
+              "from": "Kueue",
+              "to": "Kueue Kueue-1.6"
+            }
+          ]
+        }
+      ],
+      "target_version": null
+    },
+    "RFE-9835": {
+      "key": "RFE-9835",
+      "browse_url": "https://redhat.atlassian.net/browse/RFE-9835",
+      "summary": "Include upstream Kueue priority-boost annotation support in Red Hat build of Kueue",
+      "issue_type": "Feature Request",
+      "project": "RFE",
+      "status": "Backlog",
+      "resolution": null,
+      "priority": "Undefined",
+      "components": [
+        "ai-ml-workloads"
+      ],
+      "versions": [],
+      "fixVersions": [],
+      "labels": [],
+      "created": "2026-09-04T10:25:42+00:00",
+      "updated": "2026-10-01T13:44:00+00:00",
+      "reporter": "rfe-reporter",
+      "assignee": null,
+      "parent": null,
+      "subtasks": [],
+      "description": "Upstream Kueue v0.17 introduced the {{kueue.x-k8s.io/priority-boost}} annotation ([+release notes+|https://github.com/kubernetes-sigs/kueue/releases/tag/v0.17.0], [+docs+|https://kueue.sigs.k8s.io/docs/reference/labels-and-annotations/]), which allows external controllers or users to adjust a workload's effective priority after submission:\n\n{noformat}effectivePriority = workloadPriority + priorityBoost{noformat}\n\nIn v0.18, an [+example priority booster controller+|https://github.com/kubernetes-sigs/kueue/releases/tag/v0.18.0] was added that uses this annotation to implement time sharing between workloads with the same priority.\n\nAs per official [Red Hat documentation|https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/ai_workloads/red-hat-build-of-kueue#release-notes-1.3.2_release-notes] the current Red Hat build of Kueue (1.3.2) is based on upstream Kueue 0.16, so this feature is not yet available. \n\nh2. Use case\n\nIn a multi-tenant GPU sharing platform (GPUaaS), teams submit workloads at different priority levels. Within a team's queue, workloads are scheduled strictly by priority. If high-priority workloads are submitted continuously, lower-priority workloads can wait indefinitely, Kueue does not provide built-in priority aging or maximum wait time guarantees.\n\nThe {{priority-boost}} annotation would allow teams to:\n\n# Manually elevate the priority of a stuck workload without resubmitting it\n# Build external controllers that implement starvation prevention policies (e.g., gradually boosting priority based on wait time)\n\nWithout this feature, the only workaround is to delete and resubmit the workload with a higher priority class, which is disruptive and loses queue position.\n\nh2. Request\n\nInclude upstream Kueue 0.17+ in a future Red Hat build of Kueue release so that the {{priority-boost}} annotation is available to users on OpenShift.\n\n\n\n[https://github.com/openshift/kueue-operator/issues/2529|https://github.com/openshift/kueue-operator/issues/2529|smart-card]",
+      "issue_links": [
+        {
+          "type": "is related to",
+          "key": "OCPSTRAT-3851"
+        }
+      ],
+      "remote_links": [],
+      "comments": [],
+      "changelog": []
+    },
+    "HPSTRAT-124": {
+      "key": "HPSTRAT-124",
+      "browse_url": "https://redhat.atlassian.net/browse/HPSTRAT-124",
+      "summary": "Enable AI Workloads for OpenShift",
+      "issue_type": "Outcome",
+      "project": "HPSTRAT",
+      "status": "In Progress",
+      "resolution": null,
+      "priority": "Normal",
+      "components": [
+        "Node",
+        "OCPSTRAT"
+      ],
+      "versions": [],
+      "fixVersions": [],
+      "labels": [
+        "AI",
+        "GPU",
+        "Node",
+        "workload"
+      ],
+      "created": "2024-10-01T17:58:20+00:00",
+      "updated": "2026-10-01T13:50:00+00:00",
+      "reporter": "outcome-reporter",
+      "assignee": "outcome-owner",
+      "parent": null,
+      "subtasks": [],
+      "description": "*Outcome Overview*\n\nOur objective for OpenShift is to address key customer challenges in (1) managing a hybrid infrastructure, (2) accelerating new application development and application modernization, (3) *offering a platform for artificial intelligence* and (4) automating DevSecOps processes across a hybrid cloud environment. These four pillars shape our OpenShift strategy and are at the core of Red Hat’s Open Hybrid Cloud strategy. \n\nOpenShift’s path to growth relies on driving adoption and customer expansion. We need to drive customers to bring more workloads to OpenShift, deploy across more infrastructures and leverage more capabilities of our cloud native application platform. New cloud native applications make up the majority of workloads on OpenShift (and Kubernetes in general). In order to drive OpenShift growth, we need customers to bring other workloads to the platform, to drive adoption and expansion. This also includes driving new workloads like {*}AI, Data/Analytics{*}, VMs, Telco 5G Cloud-Native Network Functions and other certified ISV applications. \n\nThe more long term, strategic opportunity for new workloads is AI, which is also part of many customers’ modernization strategies to build more intelligent apps. Growing interest in generative AI, driven by large language models like ChatGPT, present a great opportunity for Red Hat to provide a platform for model training/tuning, serving/ inferencing, development and MLOps across a hybrid environment with OpenShift AI.\n\nFurthermore, increased use of OpenShift for AI provides additional revenue opportunities with AI Accelerators. The investments that are part of this brief are directly related to our ability to price OpenShift with AI Accelerators, including:\n * Kubernetes Operators tested/certified for NVIDIA, Intel, AMD (Future), Qualcomm (Future), IBM AIU (Future).  Support from the 3rd party\n * Kubernetes [Jobs|https://kubernetes.io/blog/2021/04/19/introducing-indexed-jobs/] for workloads on accelerators*\n * [Kueue|https://kueue.sigs.k8s.io/]  (Future) for workloads on accelerators*\n * [Kernel Module Management Operator|https://docs.openshift.com/container-platform/4.16/hardware_enablement/kmm-kernel-module-management.html] for accelerator kernel module life cycle\n * [Node Feature Discovery|https://docs.openshift.com/container-platform/4.16/hardware_enablement/psap-node-feature-discovery-operator.html] to expose accelerator node-level information\n * Kubernetes accelerator slicing via [Instaslice|https://github.com/project-codeflare/instaslice]*\n * Kubernetes[ Dynamic Resource Allocation|https://github.com/kubernetes/dynamic-resource-allocation] (Future) of accelerators*\n * Kubernetes [Autoscaling|https://docs.google.com/document/d/1QsN4ubjerEqo5L4bQamOFFS2lmCv5zNPis2Z8gcIITg/edit] for AI (Future) for accelerator workloads\n * Kubernetes Workload API (set’s) for AI [internal document] (Future) for accelerator workloads\n * [OCI serving of models|https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/4639-oci-volume-source] to Kubernetes pods (Future) on accelerators*\n\n[Segmentation|https://github.com/foundation-model-stack/multi-nic-cni] (Future) of AI network traffic to accelerator nodes*\n\n \n\n*Success Criteria*\n\n_What is the success criteria for this strategic outcome?  Avoid listing Features or Initiatives and instead describe \"what must be true\" for the outcome to be considered delivered._\n\nFor 2025 (OCPSTRAT-2813 AI Workloads for OpenShift for CY2025)\n * Dynamic Accelerator Slicer (based on Instaslice) - release as TP/GA\n * Red Hat build of Kueue operator - release as GA and supports Red Hat OpenShift AI needs\n * Leader Worker Set operator - release as GA and and supports llm-d needs\n * Jobset operator - release as TP/GA\n * Attribute-based Dynamic Resource Allocation (DRA) GPU selection - release as TP/GA\n * OCI Image Volume Source - release as GA\n * Artifact support in CRIO - release as DP\n * Model Registry discovery and search in Quay - release as GA\n * Attribute-based DRA (TP) - Oct 2025\n * Customer adoption of the aforementioned operators/solutions via OpenShift, OpenShift Platform Plus (for Quay) and/or Red Hat OpenShift AI\n\nFor 2026+ (see features below in this outcome)\n\n \n\n*Expected Results (what, how, when)*\n\n_What +incremental+ impact do you expect to create toward the company's Strategic Goals by delivering this outcome?  (possible examples:  unblocking sales, shifts in product metrics, etc. {+}{{+}}{+}{{+}}_ {_}provide links to metrics that will be used post-completion for review & pivot decisions{_}{_}). {}For each expected result, list +what you will measure and +when+ you will measure it (ex. provide{_} _links to existing information or metrics that will be used post-completion for review and specify when you will review the measurement such as 60 days after the work is complete)_\n\n \n\n \n\n*Post Completion Review – Actual Results*\n\n_+After+ completing the work (as determined by the \"when\" in Expected Results above), list the actual results observed / measured during Post Completion review(s)._\n\n ",
+      "issue_links": [],
+      "remote_links": [],
+      "comments": [
+        {
+          "id": "14650036",
+          "author": "contributor-1",
+          "created": "2024-10-31T18:57:57+00:00",
+          "body": "(we might reorganize these, but linking as related for now)"
+        },
+        {
+          "id": "14650037",
+          "author": "contributor-1",
+          "created": "2025-01-10T17:32:28+00:00",
+          "body": "[contributor-2] [contributor-3] [contributor-4] [contributor-5] Let's link in anything specific we need for managed, e.g. new instance types."
+        },
+        {
+          "id": "14650042",
+          "author": "contributor-2",
+          "created": "2025-07-16T21:53:49+00:00",
+          "body": "Red Hat Build of Kueue (RHBoK) 1.0 GA on 10-July 2025.\n\nRHBoK is a Kubernetes-native job queueing system that is designed to optimize cluster resource sharing and workload scheduling for diverse tasks, including batch, HPC, and AI/ML jobs.\n\nKey capabilities of RHBoK include:\n * Manage quotas and scheduling workloads efficiently.\n * Enforces fair resource usage among multiple tenants.\n * Enables quota borrowing and preemption for flexible resource allocation.\n * Supports various job types and integrates with Kubernetes components for optimized resource allocation.\n * Includes disconnected environment support (coming 2-4 weeks after 1.0 GA).\n * Confirmed compatibility with OpenShift 4.16-4.19, with current support for OpenShift 4.18 and 4.19.\n * Note that MultiKueue and Microshift environments are not yet supported in this initial release but work is planned to add support for them.\n * Docs: [https://docs.redhat.com/en/documentation/red_hat_build_of_kueue/1.0/]\n * Upstream project: [https://kueue.sigs.k8s.io/]"
+        },
+        {
+          "id": "14650047",
+          "author": "contributor-2",
+          "created": "2025-12-19T19:40:09+00:00",
+          "body": "All closed/release pending features in 2025 were moved out from OCPSTRAT-1692 AI Workloads for OpenShift to this outcome (OCPSTRAT-2813 AI Workloads for OpenShift for CY2025)."
+        },
+        {
+          "id": "18020594",
+          "author": "contributor-1",
+          "created": "2026-08-14T17:49:21+00:00",
+          "body": "[contributor-6] can you update the Assignee (eng mgr), and Architect (eng) for all these child items?\n\n[contributor-4] do you want to be Architect for these, or work with [contributor-6] to delegate?"
+        }
+      ],
+      "changelog": []
+    }
+  }
+}

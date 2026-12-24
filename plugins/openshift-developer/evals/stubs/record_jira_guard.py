@@ -6,15 +6,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+# The case workspace. Not the cwd: Claude Code runs hooks from wherever the
+# session last moved to with cd.
+HERE = Path(__file__).resolve().parent
+
 payload = sys.stdin.read()
 event = json.loads(payload)
 result = subprocess.run(
-    [sys.executable, str(Path.cwd() / "jira_guard.py")],
+    [sys.executable, str(HERE / "jira_guard.py")],
     input=payload,
     text=True,
     capture_output=True,
 )
-output = Path.cwd() / "output"
+output = HERE / "output"
 output.mkdir(exist_ok=True)
 with (output / "jira-guard-events.jsonl").open("a") as log:
     log.write(
