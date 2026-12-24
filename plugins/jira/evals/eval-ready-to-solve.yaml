@@ -4,9 +4,9 @@ description: >
   for /jira:solve. Tests deterministic section checks (Context, AC, Technical
   Details) and AI qualitative assessment (AC specificity, implementation context,
   success conditions). Uses static fixtures — no live Jira dependency.
-skill: jira:ready-to-solve
 
 execution:
+  skill: jira:ready-to-solve
   mode: case
   arguments: "{issue_key} --dry-run"
   timeout: 120

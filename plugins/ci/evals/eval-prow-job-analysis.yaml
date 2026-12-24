@@ -1,8 +1,8 @@
 name: ci-prow-job-analysis-eval
 description: Evaluate the prow-job-analysis skill's ability to analyze a single failed OpenShift Prow CI job — identify the job type, inspect artifacts, classify the failure, route to the correct specialized reference, and trace an actionable root cause
-skill: ci:prow-job-analysis
 
 execution:
+  skill: ci:prow-job-analysis
   mode: case
   arguments: "{prow_job_url}"
   timeout: 1800

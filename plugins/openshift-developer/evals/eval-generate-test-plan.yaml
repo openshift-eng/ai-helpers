@@ -4,9 +4,9 @@ description: >
   assignment, and sourcing discipline. Judges grade the generated markdown test
   plan directly: structural invariants deterministically, traceability and tier
   cost discipline by LLM.
-skill: openshift-developer:generate-test-plan
 
 execution:
+  skill: openshift-developer:generate-test-plan
   mode: case
   arguments: "{jira_key}"
   timeout: 900
