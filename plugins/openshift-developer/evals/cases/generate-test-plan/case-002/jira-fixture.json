@@ -1,0 +1,170 @@
+{
+  "snapshot": "OCPSTRAT-3444 as of 2026-10-13T12:00:00Z. People are anonymized. Links to non-public issues, links to this repository, and the linked issues' own further links are omitted. Changelogs list status changes only.",
+  "issues": {
+    "OCPSTRAT-3444": {
+      "key": "OCPSTRAT-3444",
+      "browse_url": "https://redhat.atlassian.net/browse/OCPSTRAT-3444",
+      "summary": "RHBoK (Kueue): Enable and Support Cohorts",
+      "issue_type": "Feature",
+      "project": "OCPSTRAT",
+      "status": "Release Pending",
+      "resolution": null,
+      "priority": "Normal",
+      "components": [
+        "ai-ml-workloads",
+        "Kueue"
+      ],
+      "versions": [],
+      "fixVersions": [
+        "openshift-5.0"
+      ],
+      "labels": [
+        "Kueue",
+        "Kueue-1.5"
+      ],
+      "created": "2026-07-08T14:21:08+00:00",
+      "updated": "2026-09-30T19:48:00+00:00",
+      "reporter": "reporter",
+      "assignee": "assignee",
+      "parent": null,
+      "subtasks": [],
+      "description": "h2. Goal\n\nEnable production-ready Cohort support in Red Hat Build of Kueue so platform administrators can model multi-level organizational quota hierarchies, share borrowable resources across teams, and prevent GPU/compute quota from being stranded at a single level.\n\nh2. Background\n\nSource RFE: [RHAIRFE-368|https://redhat.atlassian.net/browse/RHAIRFE-368]\n\nRHBoK 1.3 documents flat cohort membership via {{spec.cohortName}} on ClusterQueue objects. Upstream Kueue has since graduated *Hierarchical Cohorts* to GA (KEP-79, upstream v0.17), introducing a first-class {{Cohort}} CRD with:\n\n* Cohort-level shared resource quotas ({{nominalQuota}} as a shared pool)\n* Tree structures via {{spec.parentName}} (CohortTree)\n* Borrowing and lending limits at cohort and ClusterQueue levels\n* Fair sharing weights at the cohort level\n\nThis capability is required for enterprise multi-tenant GPU governance but is not yet tracked as a supported RHBoK feature. Internal GPUaaS work notes CohortResourceBudgets are limited in Kueue 1.3.1.\n\nUpstream references:\n\n* [KEP-79: Hierarchical Cohorts|https://github.com/kubernetes-sigs/kueue/tree/main/keps/79-hierarchical-cohorts]\n* [Kueue Cohort concept docs|https://kueue.sigs.k8s.io/docs/concepts/cohort/]\n\nh2. Customer Impact\n\n* Enterprise customers with nested organizational structures (departments → teams → sub-teams) who need quota to flow across hierarchy levels without manual rebalancing\n* Platform administrators running multi-tenant AI/ML clusters who need cohort-level borrowing/lending policies and fair sharing\n* RHOAI and GPUaaS deployments that depend on Kueue cohort visibility and governance (downstream UI work tracked separately in RHAIRFE-1787)\n\nWithout cohort support, unused quota stays stranded at one ClusterQueue while sibling teams or departments are starved.\n\nh2. Acceptance Criteria\n\n* [ ] RHBoK ships and supports the {{Cohort}} CRD ({{kueue.x-k8s.io/v1beta2}})\n* [ ] Administrators can configure hierarchical cohort trees with {{parentName}} to model organizational structure\n* [ ] Cohort-level resource quotas (shared pools) are supported and consumable by member ClusterQueues\n* [ ] Borrowing and lending limits operate correctly across cohort hierarchy levels\n* [ ] Fair sharing weights at the cohort level work when Fair Sharing preemption is enabled\n* [ ] ClusterQueues can join cohorts via {{spec.cohortName}} and borrow from cohort shared quota (including {{nominalQuota: 0}} borrow-only queues)\n* [ ] RHBoK operator installs required CRDs and exposes any needed configuration/feature gates\n* [ ] Prometheus metrics and observability cover cohort-level usage, borrowing, and lending\n* [ ] Documentation and example manifests added to OCP AI workloads / RHBoK docs\n* [ ] E2E validation on OpenShift with multi-level cohort scenarios (including GPU resources)\n\nh2. Technical Approach\n\n_To be refined — see_ {{rfe-strat-refine}} skill.\n\nLikely path:\n\n# Rebase RHBoK on upstream Kueue release containing Hierarchical Cohorts GA (≥0.17)\n# Enable Cohort CRD and CohortResourceBudgets in operator/OLM bundle\n# Validate preemption policies ({{reclaimWithinCohort}}, {{borrowWithinCohort}}) across hierarchy\n# Add upgrade/migration guidance from implicit flat cohorts to explicit Cohort objects\n\nh2. Dependencies\n\n* Upstream: [kubernetes-sigs/kueue KEP-79|https://github.com/kubernetes-sigs/kueue/tree/main/keps/79-hierarchical-cohorts]\n* Related OCPSTRAT: [OCPSTRAT-2911|https://redhat.atlassian.net/browse/OCPSTRAT-2911] (v1beta2 API graduation)\n* Downstream (out of scope for this Feature): [RHAIRFE-1787|https://redhat.atlassian.net/browse/RHAIRFE-1787] (Dashboard quota hierarchy UI)\n",
+      "issue_links": [
+        {
+          "type": "is incorporated by",
+          "key": "OCPKUEUE-717"
+        }
+      ],
+      "remote_links": [
+        {
+          "url": "https://github.com/openshift/kueue-operator/pull/2284",
+          "title": "openshift/kueue-operator#2284: OCPKUEUE-749: add test plan for hierarchical cohorts"
+        }
+      ],
+      "comments": [
+        {
+          "id": "17675820",
+          "author": "contributor-1",
+          "created": "2026-07-21T19:44:30+00:00",
+          "body": "Upstream e2e validation for hierarchical cohorts is in progress — PR submitted to kubernetes-sigs/kueue. Downstream validation on RHBoK is being investigated; a potential issue with webhook configuration in kueue-operator has been identified and filed (OCPBUGS-99316)."
+        },
+        {
+          "id": "17834278",
+          "author": "contributor-1",
+          "created": "2026-08-03T18:17:48+00:00",
+          "body": "h3. Update — 2026-08-03\n\n*Status:* (/) On Track\n\n*Achievements:*\n* Upstream PR [#13674|https://github.com/kubernetes-sigs/kueue/pull/13674] merged + cherry-picked to 0.18, 0.19 (integration tests: reparenting, mid-tree deletion, lendingLimit, borrowingLimit, burst queues)\n* Webhook bug [OCPBUGS-99316|https://redhat.atlassian.net/browse/OCPBUGS-99316] fixed and closed\n* Investigation spike [OCPKUEUE-718|https://redhat.atlassian.net/browse/OCPKUEUE-718] completed\n\n*Blockers/Risks:*\n* Cycle detection test (T4) blocked on upstream bug [#13553|https://github.com/kubernetes-sigs/kueue/issues/13553] — tracked in [OCPKUEUE-771|https://redhat.atlassian.net/browse/OCPKUEUE-771]\n\n*Next steps:*\n* Get upstream e2e PR [#13295|https://github.com/kubernetes-sigs/kueue/pull/13295] reviewed and merged\n* Enable upstream e2e tests in downstream CI ([OCPKUEUE-748|https://redhat.atlassian.net/browse/OCPKUEUE-748])\n* Capacity-shrink scenarios ([OCPKUEUE-766|https://redhat.atlassian.net/browse/OCPKUEUE-766])\n\n*Tracking:*\n* Dev enablement: [OCPKUEUE-717|https://redhat.atlassian.net/browse/OCPKUEUE-717]\n* QE / upstream testing: [OCPKUEUE-739|https://redhat.atlassian.net/browse/OCPKUEUE-739] (stories: OCPKUEUE-726, OCPKUEUE-766, OCPKUEUE-771)"
+        },
+        {
+          "id": "18265707",
+          "author": "contributor-1",
+          "created": "2026-09-02T17:17:47+00:00",
+          "body": "h3. Update — 2026-09-02\n\n*Status:* (/) On Track\n\n*Achievements since last update:*\n* Upstream e2e PR [#13295|https://github.com/kubernetes-sigs/kueue/pull/13295] (hierarchical cohort borrowing smoke test) *merged* and cherry-picked to release-0.18 and release-0.19\n* Upstream hierarchical cohort test work [OCPKUEUE-726|https://redhat.atlassian.net/browse/OCPKUEUE-726] *closed*\n* Capacity-shrink integration scenarios [OCPKUEUE-766|https://redhat.atlassian.net/browse/OCPKUEUE-766] *closed* (S1–S4 implemented; S5/S6 skipped as redundant/structurally impossible — documented)\n* Upstream e2e tests enabled in downstream CI [OCPKUEUE-748|https://redhat.atlassian.net/browse/OCPKUEUE-748] *closed*\n* Feature test plan [OCPKUEUE-749|https://redhat.atlassian.net/browse/OCPKUEUE-749] *closed* (PR [#2284|https://github.com/openshift/kueue-operator/pull/2284]) and reusable RHBoK test plan template [OCPKUEUE-762|https://redhat.atlassian.net/browse/OCPKUEUE-762] *closed* (PR [#2309|https://github.com/openshift/kueue-operator/pull/2309])\n* Cohort cycle panic bug [kueue#13553|https://github.com/kubernetes-sigs/kueue/issues/13553] *fixed* upstream (PR [#13571|https://github.com/kubernetes-sigs/kueue/pull/13571], merged and cherry-picked to 0.18/0.19), unblocking the cycle-detection test scenario (T4)\n\n*In progress:*\n* QE testing epic [OCPKUEUE-739|https://redhat.atlassian.net/browse/OCPKUEUE-739] — upstream and downstream validation of hierarchical cohorts\n* Cohort cycle-detection test [OCPKUEUE-771|https://redhat.atlassian.net/browse/OCPKUEUE-771] — no longer blocked (upstream panic fixed); implementation pending. Non-gating.\n\n*Tracking:*\n* Dev enablement: [OCPKUEUE-717|https://redhat.atlassian.net/browse/OCPKUEUE-717] (Closed)\n* QE / upstream testing: [OCPKUEUE-739|https://redhat.atlassian.net/browse/OCPKUEUE-739]"
+        },
+        {
+          "id": "18473115",
+          "author": "contributor-1",
+          "created": "2026-09-16T18:21:07+00:00",
+          "body": "Test Plan: [https://github.com/openshift/kueue-operator/blob/main/docs/plans/features/hierarchical-cohorts.md|https://github.com/openshift/kueue-operator/blob/main/docs/plans/features/hierarchical-cohorts.md|smart-link] "
+        },
+        {
+          "id": "18590754",
+          "author": "contributor-1",
+          "created": "2026-09-23T13:36:53+00:00",
+          "body": "h3. Update — 2026-09-23\n\n*Status:* (/) On Track\n\n*Progress since last update:*\n* Dev enablement and deployment work [OCPKUEUE-717|https://redhat.atlassian.net/browse/OCPKUEUE-717] is complete (Closed)\n* Most testing work under [OCPKUEUE-739|https://redhat.atlassian.net/browse/OCPKUEUE-739] is complete, including downstream validation, the test plan, and capacity-shrink scenarios. One upstream test case remains: cohort cycle detection [OCPKUEUE-771|https://redhat.atlassian.net/browse/OCPKUEUE-771] is in Code Review.\n* Documentation work [OSDOCS-20611|https://redhat.atlassian.net/browse/OSDOCS-20611] has started. The initial review is complete, and adjustments are underway."
+        },
+        {
+          "id": "18712156",
+          "author": "contributor-2",
+          "created": "2026-09-30T19:48:00+00:00",
+          "body": "Documentation merged. This feature will be released as part of Kueue-1.5. moving to release pending."
+        }
+      ],
+      "changelog": [
+        {
+          "created": "2026-09-30T19:46:37+00:00",
+          "author": "contributor",
+          "items": [
+            {
+              "field": "status",
+              "from": "New",
+              "to": "In Progress"
+            }
+          ]
+        },
+        {
+          "created": "2026-09-30T19:47:29+00:00",
+          "author": "contributor",
+          "items": [
+            {
+              "field": "status",
+              "from": "In Progress",
+              "to": "Release Pending"
+            }
+          ]
+        }
+      ],
+      "target_version": "openshift-5.0"
+    },
+    "OCPKUEUE-717": {
+      "key": "OCPKUEUE-717",
+      "browse_url": "https://redhat.atlassian.net/browse/OCPKUEUE-717",
+      "summary": "Enable and Support Hierarchical Cohorts in RHBoK",
+      "issue_type": "Epic",
+      "project": "OCPKUEUE",
+      "status": "Closed",
+      "resolution": "Done",
+      "priority": "Normal",
+      "components": [],
+      "versions": [],
+      "fixVersions": [],
+      "labels": [
+        "Kueue",
+        "Kueue-1.5"
+      ],
+      "created": "2026-07-13T19:06:05+00:00",
+      "updated": "2026-09-10T12:06:33+00:00",
+      "reporter": "reporter",
+      "assignee": "assignee",
+      "parent": {
+        "key": "OCPSTRAT-3444",
+        "summary": "RHBoK (Kueue): Enable and Support Cohorts",
+        "issue_type": "Feature",
+        "status": "Release Pending"
+      },
+      "subtasks": [],
+      "description": "Enable production\\-ready Cohort support in RHBoK, covering the Cohort CRD \\(kueue.x\\-k8s.io/v1beta2\\), hierarchical cohort trees, cohort\\-level shared resource quotas, borrowing/lending limits, and fair sharing weights.\n\nThis epic tracks the investigation, implementation, testing, and documentation work needed to deliver OCPSTRAT\\-3444.\n\nUpstream references:\n\\- KEP\\-79: Hierarchical Cohorts — [https://github.com/kubernetes\\-sigs/kueue/tree/main/keps/79\\-hierarchical\\-cohorts|https://github.com/kubernetes-sigs/kueue/tree/main/keps/79-hierarchical-cohorts]\n\\- Kueue Cohort concept docs — [https://kueue.sigs.k8s.io/docs/concepts/cohort/|https://kueue.sigs.k8s.io/docs/concepts/cohort/]\n\\- Source RFE: RHAIRFE\\-368\n\n",
+      "issue_links": [
+        {
+          "type": "incorporates",
+          "key": "OCPSTRAT-3444"
+        }
+      ],
+      "remote_links": [],
+      "comments": [],
+      "changelog": [
+        {
+          "created": "2026-07-13T19:10:33+00:00",
+          "author": "contributor",
+          "items": [
+            {
+              "field": "status",
+              "from": "New",
+              "to": "In Progress"
+            }
+          ]
+        },
+        {
+          "created": "2026-08-17T14:32:39+00:00",
+          "author": "contributor",
+          "items": [
+            {
+              "field": "status",
+              "from": "In Progress",
+              "to": "Closed"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

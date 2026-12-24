@@ -171,3 +171,33 @@ data instead of inventing content.
 | case-003 | OCPBUGS-52409 | Bug with a clone chain and a closed-unmerged backport |
 | case-004 | OCPSTRAT-3851 | Feature with no implementation PRs |
 | case-005 | OCPSTRAT-3154 | Source trimmed of topology, security and interoperability content, with links removed |
+
+Jira is stubbed with the same server and guard as jira-refine. The runner here
+is Claude Code, so the server is registered by staging `stubs/jira-stub.mcp.json`
+as the workspace's `.mcp.json`, and the guard runs as a `PreToolUse` hook.
+GitHub is not frozen. case-001 and case-002 read live pull requests. case-004
+assumes the feature has no implementation PR, but one has merged since
+(openshift/kueue-operator#3281), so a run that searches GitHub could find it.
+
+Each `jira-fixture.json` is a snapshot of public issues as of the date the case
+was pinned: 2026-10-13 for case-001 and case-002, 2026-10-16 for case-004.
+Later status changes, comments, links and field edits are rolled back from the
+changelog, people are replaced by role names, and links to this repository are
+dropped because they lead to this eval.
+
+case-003 and case-005 are synthetic. The real issues of case-003 are not public,
+so its fixture is written from public pull requests and the case's annotations.
+
+`runner.plugin_dirs` lists every dependency of `openshift-developer`. When one
+is missing, Claude Code disables the plugin and the skill under test never
+loads. `stubs/plugins/` holds empty placeholders for the two dependencies that
+live outside this repository.
+
+The judges that look at scenarios share one parser, `stubs/plan_judges.py`,
+because the skill may put its scenario tables in the plan or in companion
+documents. Its tests run with `python3 -m unittest test_plan_judges` from
+`stubs/`.
+
+For cases with a `repo_url`, the `before_each` hook
+`stubs/checkout_target_repo.sh` checks the repository out at `repo_ref` before
+the run starts.
