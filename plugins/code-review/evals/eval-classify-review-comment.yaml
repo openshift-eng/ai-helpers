@@ -1,8 +1,8 @@
 name: classify-review-comment-eval
 description: Evaluate the classify-review-comment skill's ability to correctly classify GitHub PR review comments by severity and topic using the label taxonomy in config.json
-skill: code-review:classify-review-comment
 
 execution:
+  skill: code-review:classify-review-comment
   mode: case
   arguments: "{comment}"
   timeout: 120

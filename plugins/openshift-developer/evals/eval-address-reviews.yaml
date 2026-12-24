@@ -1,8 +1,8 @@
 name: address-reviews-eval
 description: Evaluate the address-reviews skill's ability to categorize PR review comments, prevent duplicate replies, prioritize by type, and format responses correctly
-skill: openshift-developer:address-review-pr
 
 execution:
+  skill: openshift-developer:address-review-pr
   mode: case
   arguments: "{prompt}"
   timeout: 120

@@ -1,8 +1,8 @@
 name: detect-permafail-eval
 description: Evaluate ci:detect-permafail threshold reasoning using pre-normalized failure signatures
-skill: ci:detect-permafail
 
 execution:
+  skill: ci:detect-permafail
   mode: case
   arguments: "{input_json}"
   timeout: 180

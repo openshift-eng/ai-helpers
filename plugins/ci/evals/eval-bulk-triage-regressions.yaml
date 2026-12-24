@@ -8,9 +8,9 @@ description: |
   actually filed. GCS artifacts are read live; cases must therefore be less than
   ~6 months old (this skill only ever handles fresh regressions, so cases are
   retired rather than mirrored when their artifacts expire).
-skill: ci:bulk-triage-regressions
 
 execution:
+  skill: ci:bulk-triage-regressions
   mode: case
   arguments: "{input_json}"
   timeout: 3600

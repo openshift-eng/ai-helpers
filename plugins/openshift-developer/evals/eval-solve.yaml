@@ -3,9 +3,9 @@ description: >
   End-to-end eval of the jira-solve orchestrator against immutable pre-change commits.
   The skill selects its own implementation and quality chain; judges evaluate
   the final implementation, verification, tests, coverage, and clean worktree.
-skill: openshift-developer:jira-solve
 
 execution:
+  skill: openshift-developer:jira-solve
   mode: case
   arguments: "{issue_key} origin --ci"
   timeout: 3600
