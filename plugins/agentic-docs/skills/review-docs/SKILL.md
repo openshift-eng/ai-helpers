@@ -195,6 +195,13 @@ checks below only to selected claims; reuse unchanged independent evidence.
 **Cross-file consistency**:
 - [ ] Compare claims about the same concept across doc files — flag contradictions
 
+### Batch Verification
+
+Group related claims for efficient verification:
+- Combine grep/find checks for claims about the same file or directory into compound commands
+- Run separate `grep -c` per pattern for density checks — a combined multi-pattern grep merges counts and cannot verify individual pattern densities
+- Verify structural claims (file exists, function signature, import) with a single `find` or `grep -r` command covering all related claims
+
 ### Phase 3.5: Audit inventory coverage
 
 First pass: compare all scoped content with the inventory for missed claims.

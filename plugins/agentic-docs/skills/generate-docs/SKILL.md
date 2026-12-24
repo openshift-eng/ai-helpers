@@ -30,7 +30,7 @@ instructions directly within this task.
   the current working directory at invocation time. This is not the shell
   `PATH` environment variable; never assign to or export the shell `PATH`
   variable.
-- `--max-iterations N`: maximum review/fix passes; default `5`. Require a
+- `--max-iterations N`: maximum review/fix passes; default `3`. Require a
   positive integer.
 - `--review` or `--skip-generate`: review and fix existing documentation
   without running component-document generation.
