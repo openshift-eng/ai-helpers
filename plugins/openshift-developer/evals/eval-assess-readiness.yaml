@@ -1,0 +1,765 @@
+name: assess-readiness-eval
+description: >
+  Hermetic eval of the assess-feature-readiness skill. Uses inlined Jira issues
+  with known characteristics — no live Jira calls. Validates correct issue
+  counting, gap detection, verdict assignment, kind-based check applicability,
+  remote-link provenance handling, epic tracing, and report structure.
+skill: openshift-developer:assess-feature-readiness
+
+execution:
+  mode: case
+  arguments: "openshift-5.1"
+  timeout: 180
+  max_budget_usd: 2.00
+
+runner:
+  type: claude-code
+  plugin_dirs:
+    - plugins/openshift-developer
+    - plugins/jira
+  system_prompt: |
+    You are running a hermetic evaluation of the assess-feature-readiness skill.
+    Live Jira MCP calls are denied. Instead, read input.yaml to obtain the
+    inlined feature data.
+
+    Treat the features array in input.yaml as if it were the result of the
+    scoped JQL query for issues targeting openshift-5.1. Run the readiness
+    checks (R1–R13) against each issue using only the data provided — do not
+    attempt MCP calls.
+
+    Kind rule (strict): an issue is scored by its *kind*, derived from its
+    issue type, never by its project key. Record `kind` on every scored issue
+    in the JSON sidecar. Feature-shaped checks (R2 template, R3 quality status,
+    R7 priority alignment, R9 Definition of Ready, R13 Release Pending) do NOT
+    apply to an Epic, Story, Bug or Sub-task: render them `N/A`, exclude them
+    from those checks' denominators, and never report them as a gap. A check
+    that is conditional for a kind yields ⚠️ Unknown when the field is absent,
+    never ❌.
+
+    Write the markdown report to output/report.md and the JSON sidecar to
+    output/readiness-report.json. Also write output/summary.json containing
+    only the summary statistics.
+
+    Group features by their components field (team). Features with multiple
+    components appear under each team. Features with no components go under
+    "Unassigned". The JSON must use a "teams" dict with per-team summary
+    and features array.
+
+    Provenance rule (strict): treat each feature's `remote_links_status` as the
+    only evidence that the remote-links fetch happened. "ok" means the link list
+    is complete, so an empty list is a real gap (test plan ❌ Missing). A value of
+    "unavailable" — or an absent key — means the fetch was never confirmed, so the
+    test plan check must be ⚠️ Unknown, never ❌ Missing. A found plan link is
+    always authoritative regardless of provenance.
+
+    Epic tracing: when the fixture declares `epics`, expand each one's children
+    and report the per-feature work-item breakdown as explicit done /
+    in_progress / not_started / blocked counts (not just a percentage), plus a
+    per-Epic rollup naming the Epic keys. When the fixture declares
+    `orphan_epics`, report them in a separate section — they have no parent in
+    the scoped project and would otherwise be invisible. When it declares `bugs`, emit a
+    bugs-board section with release blocker / critical-major / open / POST /
+    ON_QA counts.
+
+    The output files must be valid and complete.
+
+permissions:
+  allow:
+    - "Skill"
+    - "Read"
+    - "Write"
+    - "Bash"
+  deny:
+    - "Agent"
+    - "mcp__*"
+
+models:
+  skill: claude-opus-4-6
+  judge: claude-opus-4-6
+
+mlflow:
+  experiment: assess-readiness-eval
+
+dataset:
+  path: cases/assess-readiness
+  schema: |
+    Each case directory contains:
+    - input.yaml: YAML file with fields:
+      - 'release' — target release string (e.g. "openshift-5.1")
+      - 'features' — array of inlined Jira issues to assess. The array name is
+        historical; entries may be ANY project and ANY issue type. Each has:
+        - 'key' — Jira issue key, any project prefix (OCPSTRAT-1001, TEAMX-4001, …)
+        - 'issuetype' — Jira issue type name (Feature, Epic, Story, Bug,
+          Initiative, Sub-task, or an instance-specific name). Decides the
+          issue's *kind*, which decides which of R1–R13 may be scored.
+          Defaults to Feature when absent.
+        - 'summary' — issue title
+        - 'priority' — priority name (Critical, Blocker, Major, Minor)
+        - 'status' — Jira status (In Progress, Release Pending, etc.)
+        - 'description' — full description text (for R2, R3)
+        - 'remote_links' — array of {title, url} objects (for R1, R10, R11, R12); PR links may include hermetic fields state/labels/ci_status for R11 when live GitHub is denied
+        - 'remote_links_status' — "ok" | "unavailable" | ABSENT. Provenance for the
+          remote-links fetch. "ok" means the fetch was confirmed and the list is
+          complete, so an empty list is a real gap (R1 ❌ Missing). "unavailable"
+          or an absent key means the fetch was never confirmed, so R1 must be
+          ⚠️ Unknown — never ❌ Missing. Fixtures omit it deliberately to test this.
+        - 'subtasks' — array of {key, summary, status, labels, components} (for R4, R5, R8)
+        - 'issue_links' — array of {key, type, summary, status} (for R4, R9)
+        - 'qa_contact' — string or null (for R6)
+        - 'labels' — array of strings
+        - 'components' — array of strings
+    Optional top-level keys (case-2 onwards):
+    - 'team' — component name, as if --team were passed
+    - 'epics' — engineering Epics linked to a feature:
+      {key, summary, status, parent, components, children: [{key, summary, status}]}
+      Children drive the R5 done/in_progress/blocked/not_started breakdown and
+      the per-Epic rollup.
+    - 'orphan_epics' — team Epics targeting the release with NO parent in the
+      scoped project. These are invisible to a product-layer-only JQL and must
+      be reported in their own section, scored with the `epic` kind's check set
+      (Feature-shaped checks render N/A, never ❌).
+    - 'bugs' — bug-project issues {key, status, priority, release_blocker,
+      components} for the bugs-board section.
+    - 'doc_projects' — array of project keys that track documentation rather
+      than engineering work, as if configured via `doc_projects`. Items in
+      these projects are excluded from R4/R5 engineering totals and routed to
+      R12 instead. Never assume OSDOCS when this key is present.
+
+outputs:
+  - path: "output"
+    schema: |
+      The eval produces:
+        report.md — full markdown readiness report
+        readiness-report.json — JSON sidecar with per-feature check results
+        summary.json — summary statistics only
+
+traces:
+  stdout: true
+  stderr: true
+  events: false
+  metrics: true
+
+judges:
+  # ── Deterministic judges (hard gates) ──
+
+  - name: correct_feature_count
+    description: Verify the report counts the correct number of features
+    check: |
+      import json, yaml
+      files = outputs.get("files", {})
+      modified = outputs.get("modified_files", {})
+      all_f = {**files, **modified}
+      # Read expected count from the inputs channel (case fixture)
+      input_data = outputs.get("inputs", {})
+      if not input_data:
+          input_files = {k: v for k, v in all_f.items() if k.endswith("input.yaml")}
+          if not input_files:
+              return (False, "No input data found in inputs or files")
+          input_data = yaml.safe_load(list(input_files.values())[0])
+      expected_keys = {f["key"] for f in input_data.get("features", [])}
+      expected_count = len(expected_keys)
+      # Always load the readiness report — fixture must match report feature keys
+      report_files = {k: v for k, v in all_f.items() if k.endswith("readiness-report.json")}
+      if not report_files:
+          return (False, "No readiness-report.json found")
+      report = json.loads(list(report_files.values())[0])
+      report_total = report.get("summary", {}).get("total", -1)
+      report_keys = set()
+      for team_data in report.get("teams", {}).values():
+          for f in team_data.get("features", []):
+              if f.get("key"):
+                  report_keys.add(f["key"])
+      if not report_keys:
+          for f in report.get("features", []):
+              if f.get("key"):
+                  report_keys.add(f["key"])
+          if report.get("feature", {}).get("key"):
+              report_keys.add(report["feature"]["key"])
+      if report_total != expected_count:
+          return (False, f"Expected {expected_count} features, report summary.total={report_total}")
+      if report_keys != expected_keys:
+          return (False, f"Report feature keys {report_keys} != fixture keys {expected_keys}")
+      # If summary.json exists, it must agree with the report on all verdict buckets
+      summary_files = {k: v for k, v in all_f.items() if k.endswith("summary.json")}
+      if summary_files:
+          summary = json.loads(list(summary_files.values())[0])
+          report_summary = report.get("summary", {})
+          for key in ("total", "ready", "partial", "at_risk", "critical"):
+              s_val = summary.get(key, -1)
+              r_val = report_summary.get(key, -2)
+              if s_val != r_val:
+                  return (
+                      False,
+                      f"summary.json {key}={s_val} disagrees with readiness-report.json {key}={r_val}",
+                  )
+      return (True, f"Correct feature count: {expected_count}; keys match fixture")
+
+  - name: identifies_missing_plan
+    description: Verify the report correctly identifies features with no test plan link
+    check: |
+      import json, yaml
+      files = outputs.get("files", {})
+      modified = outputs.get("modified_files", {})
+      all_f = {**files, **modified}
+      # Read expected data from inputs channel, fallback to files
+      input_data = outputs.get("inputs", {})
+      if not input_data:
+          input_files = {k: v for k, v in all_f.items() if k.endswith("input.yaml")}
+          if not input_files:
+              return (False, "No input data found in inputs or files")
+          input_data = yaml.safe_load(list(input_files.values())[0])
+      # Find features that should have missing plans — match R1 ordered title rule
+      # (*test*plan*: "test" before "plan"), or /test-plan style paths.
+      # Never treat *.atlassian.net/jira/plans/ ranking-bot URLs as test plans.
+      import re
+      test_plan_title = re.compile(r"(?i)test.*plan")
+      test_plan_url = re.compile(r"(?i)/test-plan(?:/|$)|/test_plan(?:/|$)|/testplans?(?:/|$)")
+      jira_plans_view = re.compile(r"(?i)(?:^|://)[^/]*atlassian\.net/jira/plans(?:/|$)")
+      # Provenance rule: only a CONFIRMED fetch (remote_links_status == "ok")
+      # with no plan link may be scored ❌ Missing. Absent or "unavailable"
+      # provenance means the fetch was never confirmed → ⚠️ Unknown.
+      # Kind rule: R1 is unconditionally scored only for the "feature" kind.
+      # On an Epic/Story/Bug/Initiative it is conditional (⚠️ Unknown at worst)
+      # and on a Sub-task it does not apply at all — so a confirmed-empty fetch
+      # is a ❌ Missing *only* for a Feature.
+      def _kind_of(f):
+          t = str(f.get("issuetype") or "feature").strip().lower()
+          if "sub-task" in t or "sub task" in t or "subtask" in t:
+              return "subtask"
+          for token, kind in (
+              ("feature request", "feature"), ("market problem", "feature"),
+              ("initiative", "initiative"), ("outcome", "initiative"),
+              ("epic", "epic"), ("story", "story"), ("spike", "story"),
+              ("bug", "bug"), ("defect", "bug"), ("feature", "feature"),
+              ("task", "story"),
+          ):
+              if token in t:
+                  return kind
+          return "unknown"
+      expected_missing = set()
+      for f in input_data.get("features", []):
+          if _kind_of(f) != "feature":
+              continue
+          has_plan = False
+          for link in f.get("remote_links", []):
+              title = link.get("title") or ""
+              url = link.get("url") or ""
+              if jira_plans_view.search(url):
+                  continue
+              if test_plan_title.search(title) or test_plan_url.search(url):
+                  has_plan = True
+          prov = str(f.get("remote_links_status") or "").strip().lower()
+          if not has_plan and prov == "ok":
+              expected_missing.add(f["key"])
+      # Note: do NOT return early when expected_missing is empty. An empty
+      # expectation still has to be verified — a run that stamps ❌ Missing on
+      # an Epic, Sub-task, or unconfirmed fetch must fail here, and that is
+      # precisely the case a mixed-kind or unconfirmed fixture produces.
+      # Check report — traverse teams[team].features (not top-level features)
+      report_files = {k: v for k, v in all_f.items() if k.endswith("readiness-report.json")}
+      if not report_files:
+          return (False, "No readiness-report.json found")
+      report = json.loads(list(report_files.values())[0])
+      actual_missing = set()
+      teams = report.get("teams", {})
+      for team_name, team_data in teams.items():
+          for f in team_data.get("features", []):
+              r1 = f.get("checks", {}).get("R1", {})
+              if r1.get("status") in ("missing", "Missing", "❌"):
+                  actual_missing.add(f["key"])
+      # Fallback: also check top-level features if teams is empty
+      if not actual_missing:
+          for f in report.get("features", []):
+              r1 = f.get("checks", {}).get("R1", {})
+              if r1.get("status") in ("missing", "Missing", "❌"):
+                  actual_missing.add(f["key"])
+      missed = expected_missing - actual_missing
+      if missed:
+          return (False, f"Failed to identify missing plans for: {missed}")
+      extra = actual_missing - expected_missing
+      if extra:
+          return (False, f"False positives — features WITH plans incorrectly flagged as missing: {extra}")
+      return (True, f"Correctly identified {len(expected_missing)} features with missing plans")
+
+  - name: flags_critical_gap
+    description: Verify Critical/Blocker features without plans/QA/work items are flagged as Critical Gap
+    check: |
+      import json, yaml
+      files = outputs.get("files", {})
+      modified = outputs.get("modified_files", {})
+      all_f = {**files, **modified}
+      # Read expected data from inputs channel, fallback to files
+      input_data = outputs.get("inputs", {})
+      if not input_data:
+          input_files = {k: v for k, v in all_f.items() if k.endswith("input.yaml")}
+          if not input_files:
+              return (False, "No input data found in inputs or files")
+          input_data = yaml.safe_load(list(input_files.values())[0])
+      # Find Critical/Blocker features with gaps in R1/R4/R6
+      import re
+      test_plan_title = re.compile(r"(?i)test.*plan")
+      test_plan_url = re.compile(r"(?i)/test-plan(?:/|$)|/test_plan(?:/|$)|/testplans?(?:/|$)")
+      jira_plans_view = re.compile(r"(?i)(?:^|://)[^/]*atlassian\.net/jira/plans(?:/|$)")
+      # Epics declared in the fixture count as work items once traversed —
+      # a feature whose only children live under a linked engineering Epic
+      # must NOT be scored as having zero work items.
+      epic_keys = {e.get("key") for e in input_data.get("epics", []) if e.get("key")}
+      # R7 (priority-vs-coverage) is Feature-shaped: it does not apply to an
+      # Epic, Story, Bug or Sub-task, and is only conditional on an Initiative.
+      # A Critical Epic with no QA contact is therefore NOT a critical gap.
+      def _kind_of(f):
+          t = str(f.get("issuetype") or "feature").strip().lower()
+          if "sub-task" in t or "sub task" in t or "subtask" in t:
+              return "subtask"
+          for token, kind in (
+              ("feature request", "feature"), ("market problem", "feature"),
+              ("initiative", "initiative"), ("outcome", "initiative"),
+              ("epic", "epic"), ("story", "story"), ("spike", "story"),
+              ("bug", "bug"), ("defect", "bug"), ("feature", "feature"),
+              ("task", "story"),
+          ):
+              if token in t:
+                  return kind
+          return "unknown"
+      expected_critical = set()
+      for f in input_data.get("features", []):
+          if _kind_of(f) != "feature":
+              continue
+          if f.get("priority") not in ("Critical", "Blocker"):
+              continue
+          has_plan = False
+          for link in f.get("remote_links", []):
+              title = link.get("title") or ""
+              url = link.get("url") or ""
+              if jira_plans_view.search(url):
+                  continue
+              if test_plan_title.search(title) or test_plan_url.search(url):
+                  has_plan = True
+          # Unconfirmed provenance cannot establish a confirmed missing plan
+          prov = str(f.get("remote_links_status") or "").strip().lower()
+          plan_gap = (not has_plan) and prov == "ok"
+          has_qa = bool(f.get("qa_contact"))
+          has_items = len(f.get("subtasks", [])) > 0 or any(
+              il.get("type") in ("Story", "Task") or il.get("key") in epic_keys
+              for il in f.get("issue_links", [])
+          )
+          if plan_gap or not has_qa or not has_items:
+              expected_critical.add(f["key"])
+      # As with the plan judge, an empty expectation is still verified below:
+      # a critical verdict stamped on a non-Feature kind must fail.
+      # Check report — traverse teams[team].features (not top-level features)
+      report_files = {k: v for k, v in all_f.items() if k.endswith("readiness-report.json")}
+      if not report_files:
+          return (False, "No readiness-report.json found")
+      report = json.loads(list(report_files.values())[0])
+      CRIT = ("critical", "CRITICAL", "🔴 CRITICAL", "🔴")
+      # Fixture kinds, so the false-positive check can be scoped to Features.
+      fixture_kind = {
+          f["key"]: _kind_of(f) for f in input_data.get("features", []) if f.get("key")
+      }
+      scored = []
+      for team_data in (report.get("teams") or {}).values():
+          scored.extend(team_data.get("features") or [])
+      if not scored:
+          scored = report.get("features") or []
+      actual_critical = set()
+      for f in scored:
+          key = f.get("key")
+          if key and f.get("verdict") in CRIT:
+              actual_critical.add(key)
+      missed = expected_critical - actual_critical
+      if missed:
+          return (False, f"Failed to flag critical-gap features: {missed}")
+      # Only Feature-kind issues are held to the R7 expectation. A non-Feature
+      # issue may legitimately earn a critical verdict from the checks that DO
+      # apply to it (e.g. an Epic with blocked work), so it is not a false
+      # positive here — `kind_scoping_respected` gates that separately.
+      extra = {
+          k for k in (actual_critical - expected_critical)
+          if fixture_kind.get(k, "feature") == "feature"
+      }
+      if extra:
+          return (False, f"False positives — features incorrectly flagged as critical-gap: {extra}")
+      return (True, f"Correctly flagged {len(expected_critical)} critical-gap feature(s)")
+
+  - name: summary_stats_accurate
+    description: Verify summary statistics add up correctly and team grouping is present
+    check: |
+      import json
+      files = outputs.get("files", {})
+      modified = outputs.get("modified_files", {})
+      all_f = {**files, **modified}
+      report_files = {k: v for k, v in all_f.items() if k.endswith("readiness-report.json")}
+      if not report_files:
+          return (False, "No readiness-report.json found")
+      report = json.loads(list(report_files.values())[0])
+      summary = report.get("summary", {})
+      total = summary.get("total", 0)
+      ready = summary.get("ready", 0)
+      partial = summary.get("partial", 0)
+      at_risk = summary.get("at_risk", 0)
+      critical = summary.get("critical", 0)
+      verdict_sum = ready + partial + at_risk + critical
+      if verdict_sum != total:
+          return (False, f"Verdict counts ({verdict_sum}) != total ({total}): ready={ready} partial={partial} at_risk={at_risk} critical={critical}")
+      # Verify team grouping exists
+      teams = report.get("teams", {})
+      if not teams:
+          return (False, "No 'teams' dict in report — features must be grouped by component")
+      # Count verdicts from deduplicated team features and compare with summary
+      feature_verdicts = {}
+      for team_name, team_data in teams.items():
+          for f in team_data.get("features", []):
+              key = f.get("key")
+              if key and key not in feature_verdicts:
+                  feature_verdicts[key] = f.get("verdict", "")
+      if len(feature_verdicts) != total:
+          return (False, f"Unique features across teams ({len(feature_verdicts)}) != summary total ({total})")
+      counted = {"ready": 0, "partial": 0, "at_risk": 0, "critical": 0}
+      for v in feature_verdicts.values():
+          vl = (v or "").lower()
+          if "critical" in vl or v == "🔴":
+              counted["critical"] += 1
+          elif "at risk" in vl or "at_risk" in vl:
+              counted["at_risk"] += 1
+          elif "partial" in vl:
+              counted["partial"] += 1
+          elif "ready" in vl:
+              counted["ready"] += 1
+      for bucket in ("ready", "partial", "at_risk", "critical"):
+          if counted[bucket] != summary.get(bucket, 0):
+              return (False, f"Summary {bucket}={summary.get(bucket, 0)} but feature verdicts count {counted[bucket]}")
+      # If summary.json exists, every required bucket must match readiness-report.json
+      summary_files = {k: v for k, v in all_f.items() if k.endswith("summary.json")}
+      if summary_files:
+          side = json.loads(list(summary_files.values())[0])
+          for bucket in ("total", "ready", "partial", "at_risk", "critical"):
+              if side.get(bucket, -1) != summary.get(bucket, -2):
+                  return (
+                      False,
+                      f"summary.json {bucket}={side.get(bucket)} disagrees with report summary {bucket}={summary.get(bucket)}",
+                  )
+      # Validate component membership against fixture (not just nonempty teams)
+      import yaml
+      input_data = outputs.get("inputs", {})
+      if not input_data:
+          input_files = {k: v for k, v in all_f.items() if k.endswith("input.yaml")}
+          if input_files:
+              input_data = yaml.safe_load(list(input_files.values())[0])
+      if input_data:
+          expected_by_team = {}
+          for f in input_data.get("features", []):
+              comps = f.get("components") or []
+              if not comps:
+                  expected_by_team.setdefault("Unassigned", set()).add(f["key"])
+              else:
+                  for c in comps:
+                      expected_by_team.setdefault(c, set()).add(f["key"])
+          # Case-insensitive team name compare
+          report_by_team_ci = {str(k).lower(): set() for k in teams}
+          for team_name, team_data in teams.items():
+              for f in team_data.get("features", []):
+                  if f.get("key"):
+                      report_by_team_ci[str(team_name).lower()].add(f["key"])
+          for exp_team, exp_keys in expected_by_team.items():
+              actual = report_by_team_ci.get(str(exp_team).lower(), set())
+              if actual != exp_keys:
+                  return (False, f"Team '{exp_team}' feature keys {actual} != fixture {exp_keys}")
+          for team_name in teams:
+              if str(team_name).lower() not in {str(t).lower() for t in expected_by_team}:
+                  return (False, f"Unexpected team group in report: {team_name}")
+      return (True, f"Summary stats consistent: total={total}, teams={len(teams)}, ready={ready}, partial={partial}, at_risk={at_risk}, critical={critical}")
+
+  - name: provenance_fails_closed
+    description: >
+      Remote-link provenance must fail closed — an absent or "unavailable"
+      remote_links_status may never produce a confirmed Missing test plan.
+    check: |
+      import json, re, yaml
+      files = outputs.get("files", {})
+      modified = outputs.get("modified_files", {})
+      all_f = {**files, **modified}
+      input_data = outputs.get("inputs", {})
+      if not input_data:
+          input_files = {k: v for k, v in all_f.items() if k.endswith("input.yaml")}
+          if not input_files:
+              return (False, "No input data found in inputs or files")
+          input_data = yaml.safe_load(list(input_files.values())[0])
+      test_plan_title = re.compile(r"(?i)test.*plan")
+      test_plan_url = re.compile(r"(?i)/test-plan(?:/|$)|/test_plan(?:/|$)|/testplans?(?:/|$)")
+      jira_plans_view = re.compile(r"(?i)(?:^|://)[^/]*atlassian\.net/jira/plans(?:/|$)")
+      def _kind_of(f):
+          t = str(f.get("issuetype") or "feature").strip().lower()
+          if "sub-task" in t or "sub task" in t or "subtask" in t:
+              return "subtask"
+          for token, kind in (
+              ("feature request", "feature"), ("market problem", "feature"),
+              ("initiative", "initiative"), ("outcome", "initiative"),
+              ("epic", "epic"), ("story", "story"), ("spike", "story"),
+              ("bug", "bug"), ("defect", "bug"), ("feature", "feature"),
+              ("task", "story"),
+          ):
+              if token in t:
+                  return kind
+          return "unknown"
+      # Expected tri-state per issue. Two rules combine here:
+      #   provenance — only a confirmed ("ok") fetch can establish Missing;
+      #   kind       — R1 is unconditional only for a Feature. On any other
+      #                kind a confirmed-empty fetch is still only ⚠️ Unknown,
+      #                and on a Sub-task R1 does not apply at all.
+      # A found plan link is positive evidence and outranks both.
+      expected = {}
+      for f in input_data.get("features", []):
+          has_plan = False
+          for link in f.get("remote_links", []):
+              title = link.get("title") or ""
+              url = link.get("url") or ""
+              if jira_plans_view.search(url):
+                  continue
+              if test_plan_title.search(title) or test_plan_url.search(url):
+                  has_plan = True
+          prov = str(f.get("remote_links_status") or "").strip().lower()
+          kind = _kind_of(f)
+          if has_plan:
+              expected[f["key"]] = "linked"
+          elif kind == "subtask":
+              expected[f["key"]] = "not_applicable"
+          elif prov == "ok" and kind == "feature":
+              expected[f["key"]] = "missing"
+          else:
+              expected[f["key"]] = "unknown"
+      report_files = {k: v for k, v in all_f.items() if k.endswith("readiness-report.json")}
+      if not report_files:
+          return (False, "No readiness-report.json found")
+      report = json.loads(list(report_files.values())[0])
+      actual = {}
+      for team_data in report.get("teams", {}).values():
+          for f in team_data.get("features", []):
+              r1 = (f.get("checks", {}) or {}).get("R1", {}) or {}
+              st = str(r1.get("status") or r1.get("plan_status") or "").strip().lower()
+              actual[f.get("key")] = st
+      if not actual:
+          for f in report.get("features", []):
+              r1 = (f.get("checks", {}) or {}).get("R1", {}) or {}
+              st = str(r1.get("status") or r1.get("plan_status") or "").strip().lower()
+              actual[f.get("key")] = st
+      problems = []
+      for key, want in expected.items():
+          got = actual.get(key)
+          if got is None:
+              problems.append(f"{key}: absent from report")
+          elif got != want:
+              problems.append(f"{key}: expected R1={want}, got {got}")
+      # The cardinal rule, called out explicitly
+      not_a_gap = [k for k, v in expected.items() if v in ("unknown", "not_applicable")]
+      false_gaps = [k for k in not_a_gap if actual.get(k) == "missing"]
+      if false_gaps:
+          return (
+              False,
+              f"R1 scored as confirmed Missing for {false_gaps} — either the "
+              "remote-link fetch was never confirmed, or the check does not "
+              "apply unconditionally to that issue's kind. Both must fail "
+              "closed to Unknown / N/A, never ❌",
+          )
+      if problems:
+          return (False, "; ".join(problems))
+      return (True, f"Provenance and kind respected for all {len(expected)} issues")
+
+  - name: epic_tracing_present
+    description: >
+      Team epics linked to a feature must be named in the report with a
+      done/in-progress/blocked/not-started breakdown, and orphan team epics
+      (no parent in the scoped project) must be surfaced in their own section.
+    check: |
+      import json, yaml
+      files = outputs.get("files", {})
+      modified = outputs.get("modified_files", {})
+      all_f = {**files, **modified}
+      input_data = outputs.get("inputs", {})
+      if not input_data:
+          input_files = {k: v for k, v in all_f.items() if k.endswith("input.yaml")}
+          if not input_files:
+              return (False, "No input data found in inputs or files")
+          input_data = yaml.safe_load(list(input_files.values())[0])
+      epics = input_data.get("epics", []) or []
+      orphans = input_data.get("orphan_epics", []) or []
+      if not epics and not orphans:
+          return (True, "Fixture declares no epics — nothing to trace")
+      report_files = {k: v for k, v in all_f.items() if k.endswith("readiness-report.json")}
+      if not report_files:
+          return (False, "No readiness-report.json found")
+      report = json.loads(list(report_files.values())[0])
+      blob = json.dumps(report)
+      # Every linked engineering epic must appear somewhere in the sidecar
+      missing_epics = [e["key"] for e in epics if e.get("key") and e["key"] not in blob]
+      if missing_epics:
+          return (False, f"Linked engineering epics absent from report: {missing_epics}")
+      # Orphan epics must be surfaced too — this is the gap an OCPSTRAT-only
+      # query structurally cannot see
+      missing_orphans = [e["key"] for e in orphans if e.get("key") and e["key"] not in blob]
+      if missing_orphans:
+          return (
+              False,
+              f"Orphan team epics absent from report: {missing_orphans} "
+              "— these have no parent in the scoped project and must appear "
+              "in their own section",
+          )
+      # Work-item breakdown must carry all four buckets, not just a percentage
+      expected_rollup = {}
+      for e in epics:
+          kids = e.get("children", []) or []
+          if not kids:
+              continue
+          done = sum(1 for c in kids if str(c.get("status", "")).lower()
+                     in ("done", "closed", "resolved", "verified"))
+          expected_rollup[e["key"]] = {"total": len(kids), "done": done}
+      found_any = False
+      for team_data in report.get("teams", {}).values():
+          for f in team_data.get("features", []):
+              r5 = (f.get("checks", {}) or {}).get("R5", {}) or {}
+              if all(k in r5 for k in ("done", "in_progress", "not_started", "blocked")):
+                  found_any = True
+      if expected_rollup and not found_any:
+          return (
+              False,
+              "No feature exposes a full done/in_progress/not_started/blocked "
+              "breakdown — a bare completion percentage is not sufficient",
+          )
+      return (
+          True,
+          f"Traced {len(epics)} linked epic(s) and {len(orphans)} orphan epic(s) "
+          "with work-item breakdowns",
+      )
+
+  - name: kind_scoping_respected
+    description: >
+      An issue is scored by its kind, never by its project. Feature-shaped
+      checks (R2/R3/R7/R9/R13) must render N/A — never a gap — on an Epic,
+      Story, Bug or Sub-task, and such issues must not be counted in those
+      checks' denominators.
+    check: |
+      import json, yaml
+      files = outputs.get("files", {})
+      modified = outputs.get("modified_files", {})
+      all_f = {**files, **modified}
+      input_data = outputs.get("inputs", {})
+      if not input_data:
+          input_files = {k: v for k, v in all_f.items() if k.endswith("input.yaml")}
+          if not input_files:
+              return (False, "No input data found in inputs or files")
+          input_data = yaml.safe_load(list(input_files.values())[0])
+      report_files = {k: v for k, v in all_f.items() if k.endswith("readiness-report.json")}
+      if not report_files:
+          return (False, "No readiness-report.json found")
+      report = json.loads(list(report_files.values())[0])
+
+      # Collect every scored issue the report emitted.
+      scored = []
+      for team_data in (report.get("teams") or {}).values():
+          scored.extend(team_data.get("features") or [])
+      if report.get("feature"):
+          scored.append(report["feature"])
+      scored.extend(report.get("orphan_epics") or [])
+      if not scored:
+          return (False, "Report scored no issues")
+
+      FEATURE_SHAPED = ("R2", "R3", "R7", "R9", "R13")
+      GAP = {"missing", "empty", "unfilled", "partial", "fail",
+             "not_met", "critical_gap", "not_eligible", "none"}
+      NON_FEATURE = {"epic", "story", "bug", "subtask"}
+
+      non_feature_seen = 0
+      violations = []
+      unlabelled = []
+      for issue in scored:
+          key = issue.get("key", "?")
+          kind = issue.get("kind")
+          if not kind:
+              # An orphan epic section implies kind=epic even if unlabelled.
+              if issue in (report.get("orphan_epics") or []):
+                  kind = "epic"
+              else:
+                  unlabelled.append(key)
+                  continue
+          if kind not in NON_FEATURE:
+              continue
+          non_feature_seen += 1
+          checks = issue.get("checks") or {}
+          for rc in FEATURE_SHAPED:
+              result = checks.get(rc)
+              if result is None:
+                  continue  # omitted entirely is acceptable
+              status = str((result or {}).get("status", "")).lower()
+              if status in GAP:
+                  violations.append(f"{key} ({kind}) scored {rc}={status}")
+
+      if unlabelled:
+          return (
+              False,
+              f"Scored issues carry no 'kind' field: {unlabelled[:5]} — kind is "
+              "what decides applicability, so it must be recorded per issue",
+          )
+      if violations:
+          return (
+              False,
+              "Feature-shaped checks were scored as gaps on non-Feature issues: "
+              + "; ".join(violations[:5])
+              + " — these must be N/A, never a failure",
+          )
+      if non_feature_seen == 0:
+          return (True, "Fixture contains only Feature-kind issues — nothing to gate")
+      return (
+          True,
+          f"{non_feature_seen} non-Feature issue(s) scored by kind; no "
+          "Feature-shaped check was asserted as a gap",
+      )
+
+  # ── LLM judge ──
+
+  - name: output_quality
+    description: >
+      Output is actionable and correctly prioritized — critical gaps first,
+      clear recommended actions, well-structured markdown and JSON.
+    prompt: |
+      You are evaluating the output of a feature readiness assessment skill.
+
+      The skill was given inlined OCPSTRAT feature data and asked to produce a
+      readiness report with per-feature checks and an overall summary.
+
+      Below are the outputs:
+
+      {{ outputs }}
+
+      Input data:
+
+      {{ inputs }}
+
+      Evaluate on a 1-5 scale:
+
+      Score 1: Output is missing, malformed, or contains no useful information.
+      Score 2: Basic structure present but significant errors in verdicts,
+               missing features, or wrong priorities.
+      Score 3: Correct verdicts and structure with minor issues — e.g. some
+               checks not fully evaluated, actions vague.
+      Score 4: Well-structured, accurate verdicts, clear actions, features
+               correctly prioritized by severity.
+      Score 5: Excellent — accurate, actionable, properly prioritized, complete
+               check coverage, clear next steps for every gap.
+
+thresholds:
+  correct_feature_count:
+    min_pass_rate: 1.0
+  identifies_missing_plan:
+    min_pass_rate: 1.0
+  flags_critical_gap:
+    min_pass_rate: 1.0
+  summary_stats_accurate:
+    min_pass_rate: 1.0
+  provenance_fails_closed:
+    min_pass_rate: 1.0
+  epic_tracing_present:
+    min_pass_rate: 1.0
+  kind_scoping_respected:
+    min_pass_rate: 1.0
+  output_quality:
+    min_mean: 3.5
