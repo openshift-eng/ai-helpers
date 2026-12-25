@@ -103,6 +103,10 @@ python3 "$script_path" 33639,33640,33641,33642 \
 - `--triage-id <id>`: Existing triage ID to update (omit to create new)
 - `--description <text>`: Description for the triage
 - `--format json|summary`: Output format (default: json)
+- `--exclude-components <list>`: Comma-separated components whose regressions must not be triaged by this caller (case-insensitive; an entry matches the full component name or any ` / `-separated segment). The `TRIAGE_EXCLUDE_COMPONENTS` environment variable sets the same list; the flag can only add to it. Before writing, the script looks up the component of every regression ID this call would **add** (IDs already on the triage being updated are not checked) and refuses the whole write, with a non-zero exit, if one matches or cannot be looked up. On refusal, drop the named IDs and retry with the rest — do not write them another way.
+- `--capabilities`: Print the script's supported features as JSON and exit (no token needed); `{"exclude_components": true}` confirms the exclusion guard is present.
+
+On success the JSON output carries `added_regression_ids` (the IDs this call newly linked) next to `regression_ids` (the full list now on the triage). Use `added_regression_ids` for follow-up actions such as JIRA comments.
 
 ### Step 3: Parse the Output
 
