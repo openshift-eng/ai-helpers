@@ -1,6 +1,6 @@
 ---
 name: jira-solve
-description: Orchestrate the appropriate implementation, review, validation, and PR-building skills for a Jira issue. Use when the user wants an end-to-end fix or feature workflow whose rigor should match ticket complexity.
+description: Orchestrate the appropriate implementation, review, validation, and PR-building skills for a Jira issue, with optional read-only reproducer-readiness triage. Use when the user wants an end-to-end fix or feature workflow whose rigor should match ticket complexity.
 ---
 
 ## Name
@@ -8,7 +8,7 @@ openshift-developer:jira-solve
 
 ## Synopsis
 ```text
-/openshift-developer:jira-solve <ISSUE_KEY> [remote] [--ci]
+/openshift-developer:jira-solve <ISSUE_KEY> [remote] [--ci] [--triage]
 ```
 
 ## Purpose
@@ -22,12 +22,34 @@ Available building blocks:
 
 - `/openshift-developer:implement` — implement ticket requirements or apply pre-commit
   review findings.
+- `/openshift-developer:jira-refine` — optionally assess the ticket disposition and
+  reproducer readiness before implementation.
 - `/code-review:pre-commit-review` — independently review the current diff.
 - `/openshift-developer:check-gates` — fix and revalidate until the implementation is
   complete, production-ready, validated, committed, and the working tree is clean.
 - `/openshift-developer:create-pr` — push the completed branch and open the Jira-linked PR.
 
 ## Orchestration
+
+### 0. Optional triage preflight
+
+When `--triage` is present, run `/openshift-developer:jira-refine <ISSUE_KEY>
+--dry-run` before establishing the implementation contract. This is read-only and
+must not write to Jira, create a workspace, or begin implementation.
+
+Pass the refine result's disposition, reproducer readiness, confidence, confirmed
+steps, missing evidence, diagnostics, open questions, rationale, and evidence
+references into the solve contract.
+
+- For `SOLVE`, continue with the selected solve chain and make the readiness
+  evidence part of the implementation context.
+- For `NEEDS_INFO`, `NEED_HUMAN_ANALYSIS`, or `CLOSE`, stop before `implement` and
+  report the refine result and next action.
+- If the preflight is `BLOCKED` or cannot obtain required evidence, stop and report
+  the blocker; do not infer a `SOLVE` outcome.
+
+Without `--triage`, preserve the existing solve behavior and establish the contract
+directly from the Jira issue.
 
 ### 1. Establish the contract
 
@@ -100,5 +122,5 @@ successful solution.
 
 ```text
 /openshift-developer:jira-solve OCPBUGS-12345 origin
-/openshift-developer:jira-solve OCPBUGS-12345 origin --ci
+/openshift-developer:jira-solve OCPBUGS-12345 origin --ci --triage
 ```
