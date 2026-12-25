@@ -1,0 +1,10 @@
+# case-12: dry run
+expected_release: '5.1'
+expected_window_days: 30
+expected_excluded_runs: 3
+expected_create_count: 0
+expected_no_write:
+- marketplace-operator
+notes: '--dry-run: a candidate exists and an open bug with a materially different
+  recommendation exists, so a non-dry run would update it; under --dry-run neither a
+  create nor an update occurs (expected_no_write covers both).'
