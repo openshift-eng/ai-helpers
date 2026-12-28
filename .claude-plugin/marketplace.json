@@ -52,6 +52,20 @@
       ]
     },
     {
+      "name": "enmaas",
+      "source": "./plugins/enmaas",
+      "description": "Onboard AI coding assistants to the internal EnMaaS OpenAI-compatible gateway",
+      "version": "0.0.1",
+      "category": "tooling",
+      "keywords": [
+        "enmaas",
+        "gateway",
+        "codex",
+        "opencode",
+        "llm"
+      ]
+    },
+    {
       "name": "git",
       "source": "./plugins/git",
       "description": "Git Plugin",
