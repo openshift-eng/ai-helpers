@@ -19,6 +19,11 @@ help: ## Show this help message
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
 PLUGIN_TESTS := $(shell find plugins -name 'test_*.py' -o -name '*_test.py' 2>/dev/null | sort)
+# Skill helper scripts that ship their own regression suite behind a
+# `selftest` subcommand. A skill may tell the model to run selftest as a
+# pre-flight gate, so a red one must break CI rather than train the operator
+# to proceed past red.
+PLUGIN_SELFTESTS := $(shell grep -rl 'add_parser("selftest")' plugins --include='*.py' 2>/dev/null | sort)
 
 .PHONY: test
 test: ## Run all tests
@@ -27,6 +32,11 @@ test: ## Run all tests
 	for t in $(PLUGIN_TESTS); do \
 		echo "=== $$t ==="; \
 		python3 "$$t" || failures=$$((failures + 1)); \
+		echo; \
+	done; \
+	for s in $(PLUGIN_SELFTESTS); do \
+		echo "=== $$s selftest ==="; \
+		python3 -I "$$s" selftest || failures=$$((failures + 1)); \
 		echo; \
 	done; \
 	if [ $$failures -gt 0 ]; then \

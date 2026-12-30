@@ -171,3 +171,16 @@ data instead of inventing content.
 | case-003 | OCPBUGS-52409 | Bug with a clone chain and a closed-unmerged backport |
 | case-004 | OCPSTRAT-3851 | Feature with no implementation PRs |
 | case-005 | OCPSTRAT-3154 | Source trimmed of topology, security and interoperability content, with links removed |
+
+## assess-readiness (`cases/assess-readiness`)
+
+Hermetic evaluation of the assess-feature-readiness skill against inlined Jira
+payloads — no live Jira calls. Whether the skill scopes issues by *kind* rather
+than project key, fails closed on unconfirmed fetches, traces the engineering
+Epic domain, and keeps acquisition detail out of the audience-facing report.
+
+| Case | Scope | Description |
+|------|-------|-------------|
+| case-1 | Release-wide, 5 Features | Baseline scoring and grouping; absent `remote_links_status` must yield ⚠️ Unknown, never ❌ Missing |
+| case-2 | Team-scoped (`networking`), 5 Features | Epic tracing with per-Epic rollup, orphan Epics, and the bugs board; work progress rendered as a full breakdown |
+| case-3 | Team-scoped (`platform-net`), 6 mixed kinds | Epic, Story, Bug, Initiative, an unseen type and a Sub-task; Feature-shaped checks must render `N/A` and stay out of denominators, with `doc_projects` overridden away from OSDOCS |
