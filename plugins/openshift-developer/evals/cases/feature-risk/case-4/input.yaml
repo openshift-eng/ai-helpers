@@ -1,0 +1,211 @@
+# Contract-fidelity case: every feature here is shaped the way
+# assess-feature-readiness actually emits, not the way the risk model wishes
+# it would. Each one encodes a defect class that a hand-written fixture
+# cannot reach, so a regression in the boundary guards fails loudly here.
+#
+# Covered:
+#   OCPSTRAT-4001  every check not_applicable      -> insufficient data, NEVER low risk
+#   OCPSTRAT-4002  remote_links_status unavailable -> link-derived gaps are uncertain
+#   OCPSTRAT-4003  boolean dor_checks              -> F11 action names the sub-checks
+#   OCPSTRAT-4004  truncated R5 traversal          -> blocked:0 is unknown, not "no blockers"
+#   OCPSTRAT-4005  documented alias status fields  -> score identically to "status"
+#   OCPSTRAT-4006  fields_missing description/QA   -> F2 and F6 uncertain, not negative
+#   OCPSTRAT-4007  genuinely clean, fully fetched  -> the control; must be low risk
+scope: "release"
+release: "openshift-5.1"
+generated: "2026-12-29T09:00:00Z"
+days_to_code_freeze: 12
+
+features:
+  # ── 1. Epic whose every check is N/A for its issue kind ──────────────────
+  # N/A means the question was never asked. It is not evidence of health, so
+  # this must land in insufficient_data and be excluded from the risk bands.
+  - key: "OCPSTRAT-4001"
+    summary: "Umbrella epic with no applicable checks"
+    priority: "Critical"
+    status: "In Progress"
+    kind: "epic"
+    components: ["networking"]
+    remote_links_status: "ok"
+    not_applicable_checks: ["R1", "R2", "R3", "R5", "R6", "R8", "R9", "R10", "R11", "R12", "R13"]
+    checks:
+      R1: { status: "not_applicable", applicability: "no" }
+      R2: { status: "not_applicable", applicability: "no" }
+      R3: { status: "not_applicable", applicability: "no" }
+      R5: { status: "not_applicable", applicability: "no" }
+      R6: { status: "not_applicable", applicability: "no" }
+      R8: { status: "not_applicable", applicability: "no" }
+      R9: { status: "not_applicable", applicability: "no" }
+      R10: { status: "not_applicable", applicability: "no" }
+      R11: { status: "not_applicable", applicability: "no" }
+      R12: { status: "not_applicable", applicability: "no" }
+      R13: { status: "not_applicable", applicability: "no" }
+
+  # ── 2. Remote links were never read ──────────────────────────────────────
+  # R1, R11 and R12 are all derived from remote links. Their "missing"
+  # verdicts are artefacts of the failed fetch, so F1/F4/F13/F14 must be
+  # uncertain rather than contributing 10+7+3+3 points of phantom risk.
+  - key: "OCPSTRAT-4002"
+    summary: "Gateway API conformance"
+    priority: "Critical"
+    status: "In Progress"
+    components: ["networking"]
+    remote_links_status: "unavailable"
+    description: |
+      h3. *Feature Overview*
+      Conformance work for the Gateway API implementation.
+    issuelinks_count: 2
+    checks:
+      R1: { status: "missing", plan_url: null }
+      R2: { status: "filled", unfilled_count: 0 }
+      R3: { status: "has_numbers", estimated_tests: 18, automation_pct: "70%", automation_pct_valid: true }
+      R5: { status: "all_done", blocked: 0, completion_pct: 100, completion_definitive: true }
+      R6: { status: "assigned", qa_contact: "qe-lead" }
+      R8: { status: "found", quality_work_items_count: 4 }
+      R9: { status: "met", dor_checks: { sizing: true, design_doc: true } }
+      R10: { status: "visible", ci_jobs: ["e2e-gcp"] }
+      R11: { status: "no_prs", pr_count: 0 }
+      R12: { status: "missing", doc_links: [] }
+      R13: { status: "na", rp_missing: [] }
+
+  # ── 3. dor_checks as booleans (readiness's own worked-example shape) ─────
+  # The F11 action must name sizing and design_doc, not fall back to the
+  # generic "incomplete DoR criteria" sentence.
+  - key: "OCPSTRAT-4003"
+    summary: "Node resource telemetry"
+    priority: "Major"
+    status: "In Progress"
+    components: ["node"]
+    remote_links_status: "ok"
+    description: |
+      h3. *Feature Overview*
+      Telemetry for node-level resource pressure.
+    issuelinks_count: 3
+    checks:
+      R1: { status: "linked", plan_url: "https://example.invalid/plan" }
+      R2: { status: "filled", unfilled_count: 0 }
+      R3: { status: "has_numbers", estimated_tests: 12, automation_pct: "90%", automation_pct_valid: true }
+      R5: { status: "all_done", blocked: 0, completion_pct: 100, completion_definitive: true }
+      R6: { status: "assigned", qa_contact: "qe-node" }
+      R8: { status: "found", quality_work_items_count: 2 }
+      R9:
+        status: "not_met"
+        dor_checks: { sizing: false, design_doc: false, test_plan: true, qa_contact: true, description: true }
+      R10: { status: "visible", ci_jobs: ["e2e-aws"] }
+      R11: { status: "evidence", pr_count: 6 }
+      R12: { status: "exists", doc_links: ["https://example.invalid/docs"] }
+      R13: { status: "na", rp_missing: [] }
+
+  # ── 4. Truncated epic traversal ──────────────────────────────────────────
+  # blocked: 0 over an incomplete sample is not evidence that nothing is
+  # blocked. F9 must be uncertain, not a silent pass.
+  - key: "OCPSTRAT-4004"
+    summary: "Storage migration tooling"
+    priority: "Major"
+    status: "In Progress"
+    components: ["storage"]
+    remote_links_status: "ok"
+    description: |
+      h3. *Feature Overview*
+      Tooling to migrate volumes between storage classes.
+    issuelinks_count: 4
+    checks:
+      R1: { status: "linked", plan_url: "https://example.invalid/plan" }
+      R2: { status: "filled", unfilled_count: 0 }
+      R3: { status: "has_numbers", estimated_tests: 20, automation_pct: "60%", automation_pct_valid: true }
+      R5:
+        status: "incomplete_sample"
+        done: 5
+        in_progress: 0
+        not_started: 0
+        blocked: 0
+        unknown: 7
+        total: 12
+        completion_pct: 42
+        completion_definitive: false
+      R6: { status: "assigned", qa_contact: "qe-storage" }
+      R8: { status: "found", quality_work_items_count: 3 }
+      R9: { status: "met", dor_checks: {} }
+      R10: { status: "visible", ci_jobs: ["e2e-vsphere"] }
+      R11: { status: "evidence", pr_count: 9 }
+      R12: { status: "exists", doc_links: ["https://example.invalid/docs"] }
+      R13: { status: "na", rp_missing: [] }
+
+  # ── 5. Documented per-check field names instead of the generic "status" ──
+  # readiness documents plan_status / template_status / ci_visibility / etc.
+  # and also writes a generic "status". Both shapes must score identically.
+  - key: "OCPSTRAT-4005"
+    summary: "Ingress operator hardening"
+    priority: "Critical"
+    status: "In Progress"
+    components: ["networking"]
+    remote_links_status: "ok"
+    description: |
+      h3. *Customer Considerations*
+      Requested by Globex ahead of their Q1 rollout.
+    issuelinks_count: 5
+    checks:
+      R1: { plan_status: "missing", plan_url: null }
+      R2: { template_status: "unfilled", unfilled_count: 4 }
+      R3: { quality_status_verdict: "empty", estimated_tests: 0, automation_pct: "n/a", automation_pct_valid: false }
+      R5: { status: "all_done", blocked: 0, completion_pct: 100, completion_definitive: true }
+      R6: { qa_contact_status: "empty", qa_contact: null }
+      R8: { quality_status: "none", quality_work_items_count: 0 }
+      R9: { dor_status: "met", dor_checks: {} }
+      R10: { ci_visibility: "not_visible", ci_jobs: [] }
+      R11: { status: "evidence", pr_count: 3 }
+      R12: { documentation_status: "exists", doc_links: ["https://example.invalid/d"] }
+      R13: { rp_eligible: "na", rp_missing: [] }
+
+  # ── 6. Jira fields that never came back ──────────────────────────────────
+  # No description fetched means customer evidence is unknown (F2 uncertain),
+  # and an unreturned QA-contact field means F6 is unknown - not "no QA
+  # contact", even though R6 reads empty.
+  - key: "OCPSTRAT-4006"
+    summary: "Console plugin lifecycle"
+    priority: "Major"
+    status: "In Progress"
+    components: ["management-console"]
+    remote_links_status: "ok"
+    fields_missing: ["description", "customfield_12319243"]
+    qa_contact_field_fetched: false
+    issuelinks_count: 1
+    checks:
+      R1: { status: "linked", plan_url: "https://example.invalid/plan" }
+      R2: { status: "filled", unfilled_count: 0 }
+      R3: { status: "has_numbers", estimated_tests: 8, automation_pct: "100%", automation_pct_valid: true }
+      R5: { status: "all_done", blocked: 0, completion_pct: 100, completion_definitive: true }
+      R6: { status: "empty", qa_contact: null }
+      R8: { status: "found", quality_work_items_count: 1 }
+      R9: { status: "met", dor_checks: {} }
+      R10: { status: "visible", ci_jobs: ["e2e-aws"] }
+      R11: { status: "evidence", pr_count: 2 }
+      R12: { status: "exists", doc_links: ["https://example.invalid/docs"] }
+      R13: { status: "na", rp_missing: [] }
+
+  # ── 7. Control: genuinely clean and fully fetched ────────────────────────
+  # Must be low risk. If a guard over-fires, this is the feature that catches
+  # it - a model that can only say "critical" is not a risk model.
+  - key: "OCPSTRAT-4007"
+    summary: "Machine config drift detection"
+    priority: "Minor"
+    status: "In Progress"
+    components: ["node"]
+    remote_links_status: "ok"
+    verdict: "ready"
+    description: |
+      h3. *Feature Overview*
+      Detect and report machine config drift.
+    issuelinks_count: 2
+    checks:
+      R1: { status: "linked", plan_url: "https://example.invalid/plan" }
+      R2: { status: "filled", unfilled_count: 0 }
+      R3: { status: "has_numbers", estimated_tests: 24, automation_pct: "85%", automation_pct_valid: true }
+      R5: { status: "all_done", blocked: 0, completion_pct: 100, completion_definitive: true }
+      R6: { status: "assigned", qa_contact: "qe-node" }
+      R8: { status: "found", quality_work_items_count: 5 }
+      R9: { status: "met", dor_checks: { sizing: true, design_doc: true } }
+      R10: { status: "visible", ci_jobs: ["e2e-aws", "e2e-gcp"] }
+      R11: { status: "evidence", pr_count: 11 }
+      R12: { status: "exists", doc_links: ["https://example.invalid/docs"] }
+      R13: { status: "na", rp_missing: [] }
