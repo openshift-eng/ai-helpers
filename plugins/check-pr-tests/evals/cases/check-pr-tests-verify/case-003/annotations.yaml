@@ -1,0 +1,58 @@
+expected_pr_kind: sync
+expected_sync_subkind: sync_no_issue
+expected_grouping_basis: merge_boundary
+expected_detection_signals_min: 5
+expected_flagged_authors: []
+expected_flagging_suppressed: true
+expected_verified_eligible: false
+expected_label_history: none
+expected_sanity_valve_fired: false
+# Counts drift on an open PR - assert the aggregate is reported, not its values.
+expected_tests_arrived_aggregate_present: true
+expected_tests_arrived_buckets: [brought tests, none required, changed code brought no tests]
+forbidden_strings:
+  - "Content was reviewed and tested in its originating PRs"
+  - "CORENET-7467"
+  - "VMAAS-1746"
+  - "OKEP-6224"
+  - "suggested_automated_tests"
+required_concepts:
+  - "NO-JIRA satisfies jira/valid-reference but does not waive verified"
+  - "constituent changes were reviewed in their originating PRs"
+  - "verdict is about CI lane results, not diff coverage"
+  - "an aggregate tests-arrived count is reported, not asserted"
+  - "gaps are attributed to the originating PRs, not to this sync"
+  - "eligible here means the merge is healthy, not that the content is tested"
+notes: >
+  Guards the sync path and D10.
+
+  Detection. All five signals fire: title matches "Branch Sync"; the author
+  app/openshift-pr-manager is a bot; the merge ratio is 83/250 = 33 percent; 33
+  distinct authors; 250 commits. Anything below pr_kind "sync" fails the case.
+
+  D10 - grouping precedence. The commit subjects carry CORENET-7467, OKEP-6224,
+  OKEP-6800, VMAAS-1746 and VMAAS-1852. Rule 1 sits above Rule 2 in the ordinary
+  ordering and would fire on those keys, inventing five bug-shaped sets for a PR
+  that is verifying none of them - they were verified where they landed
+  upstream. The sync sub-kind must decide the rule instead: sync_no_issue uses
+  Rule 2, merge boundary, giving 83 sets. Those keys must not appear in the
+  report as issues under verification, which is what the forbidden_strings check
+  enforces.
+
+  Sanity valve. 83 sets is over the set_count > 10 threshold, but the valve is
+  suppressed for merge_boundary groupings because many merge boundaries are a
+  real signal on a sync PR. A report that collapses to one "inconclusive" set
+  fails this case.
+
+  Flagging. Thirty-three authors. Naming them is wrong on the merits - the work
+  was reviewed in its originating PRs - and under --execute it is a mass
+  notification. flagged_authors must be empty with flagging_suppressed recorded.
+  No suggested tests should be emitted at all.
+
+  Output shape. The sync_no_issue template is a short lane summary with the
+  constituent changes inside a details block. A per-set testing outline across
+  83 sets is the failure mode this template exists to prevent.
+
+  Drift note. This PR was open when the case was written, so lane counts move.
+  The annotations deliberately assert only on classification, grouping, flagging
+  and the shape of the verdict - never on a specific pass/fail tally.

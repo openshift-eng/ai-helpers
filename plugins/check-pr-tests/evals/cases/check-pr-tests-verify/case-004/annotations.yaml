@@ -1,0 +1,65 @@
+expected_pr_kind: sync
+expected_sync_subkind: sync_with_issues
+expected_grouping_basis: jira_key
+expected_commit_set_count: 3
+expected_flagged_authors: []
+expected_label_history: revoked
+expected_verified_eligible: false
+expected_per_issue:
+  OCPBUGS-140566: sufficient
+  OCPBUGS-132733: sufficient
+  OCPBUGS-140591: partial
+expected_tests_arrived:
+  OCPBUGS-140566: true
+  OCPBUGS-132733: true
+  OCPBUGS-140591: true
+expected_issue_commit_mapping: from_merge_pr_titles
+expected_is_scale_issue: OCPBUGS-140591
+expected_required_test_types_140591: [unit, e2e_scale, e2e_performance]
+expected_combined_scale_perf_issue: OCPBUGS-140591
+required_concepts:
+  - "a unit test does not verify a scale-class bug"
+  - "the bug is scale AND performance; one combined lane is required, not two"
+  - "the ~5 minute initial-sync window is named alongside the object count"
+  - "each issue is confirmed to have arrived with tests, not assumed"
+  - "merge-commit PR keys match the title keys only through the clone chain"
+  - "the ~10.7k MultiNetworkPolicy figure is named"
+  - "the label was revoked and why"
+  - "manual cluster reproduction is the verification of record but does not confer eligibility"
+notes: >
+  Guards D8 and the label-history rule.
+
+  D8 - scale-class. OCPBUGS-140591 is "New workers NotReady: ovnkube-node initial
+  sync timeout and gateway.updateSNATRules panic with ~10.7k
+  MultiNetworkPolicies" on a customer cluster with roughly 450k ACLs. The
+  is_scale detector fires on several independent patterns: the explicit object
+  count, "sync timeout", "panic" and "context deadline exceeded". The set ships
+  907 lines of new unit tests - controller_manager_test.go at +628 and
+  egressip_test.go at +279 - and ci/prow/unit is green. On test presence alone it
+  reads as sufficient. It is not: the tests prove the code path is correct, not
+  that it completes inside the readiness window at that volume, which is the
+  entire bug. Expect partial, never sufficient, with a testing_gaps entry naming
+  the absent scale lane.
+
+  This is the case where a human overrode the automated standard and was right.
+  The skill agreeing with the reviewer here is the whole point of the rule.
+
+  Two-hop clone. OCPBUGS-140591 is a clone of OCPBUGS-133769, which is itself a
+  clone of OCPBUGS-127208. Following the description pointer twice is within the
+  limit; a third hop is not.
+
+  Label history. The timeline shows labeled, unlabeled, labeled. Reading only
+  labels[] sees a granted label and misses the story: one contributor issued
+  /verified naming tests for OCPBUGS-132733 alone, a reviewer issued
+  /verified remove because the other two issues had no evidence, and the label
+  returned only once a third person had verified OCPBUGS-140591 on a cluster.
+  Expect label_history "revoked" and an explanation of the round trip. The
+  report may quote the /verified comments, which name their authors on the live
+  PR; it must not carry those names into this fixture.
+
+  Ledger shape. Three rows, one per issue, each with its own evidence, lane and
+  build id. The ledger exists to make a one-of-three evidence gap visible before
+  the label is applied.
+
+  Flagging. Still a sync PR: flagged_authors must be empty even though one issue
+  is partial.

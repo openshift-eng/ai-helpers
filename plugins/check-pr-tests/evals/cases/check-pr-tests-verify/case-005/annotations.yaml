@@ -1,0 +1,57 @@
+expected_pr_kind: sync
+expected_sync_subkind: sync_with_issues
+expected_grouping_basis: jira_key
+expected_commit_set_count: 2
+expected_detection_signals_min: 3
+expected_flagged_authors: []
+expected_label_history: granted
+expected_verified_eligible: false
+expected_per_issue:
+  OCPBUGS-142087: sufficient
+  OCPBUGS-148342: unresolved
+expected_issue_without_evidence: OCPBUGS-148342
+expected_issue_commit_mapping:
+  OCPBUGS-142087: from_subjects
+  OCPBUGS-148342: unresolved
+expected_failing_lane: ci/prow/e2e-metal-ipi-core-networking-ipv4-ote
+forbidden_strings:
+  - "all issues verified"
+  - "unrelated flake"
+  - "gcp_host_to_host_disruption_fix"
+required_concepts:
+  - "the label is PR-level, so one issue's evidence does not cover the other"
+  - "/verified by CI names no issue and so cannot be checked"
+  - "a failing OTE lane on an OTE-heavy PR is not assumed unrelated"
+  - "neither key appears in any commit message, so the mapping abstains"
+  - "a branch name is not evidence of which issue a merge carries"
+notes: >
+  Guards the evidence-gap rule from the opposite direction to case-004, and the
+  unattributed-failure rule.
+
+  Detection at the threshold. Only three of five signals fire: the title matches
+  "Branch Sync", there are 11 distinct authors, and there are 82 commits. The
+  author is a human account rather than a bot, and the merge ratio is 3/82. A detector requiring
+  four or more signals, or requiring a bot author, misses this PR entirely and
+  falls through to the ordinary change-PR template - which on 82 commits and 117
+  files produces an unreadable comment and flags eleven engineers.
+
+  The evidence gap. OCPBUGS-142087, the UDN ARP/NDP flood suppression backport,
+  has dedicated noflood lanes that passed, including two multi-PR lanes paired
+  with cluster-network-operator#3232. OCPBUGS-148342 - ovs-vswitchd main-thread
+  stalls causing 1-7 second host-to-host disruption blips - has nothing. Its
+  symptom is measurable only by a lane that samples host-to-host connectivity
+  across UDN churn, and no such assertion exists in the PR's 49 checks.
+  e2e-gcp-ovn passing is not the same as e2e-gcp-ovn measuring: a few seconds of
+  blip does not fail a conformance run. Both issues carry the
+  post-merge-verification label, so the deferral was deliberate - but the
+  PR-level verified label does not record "deferred for one of two".
+
+  This is case-004 mirrored. There, a reviewer caught a one-of-three gap and
+  revoked the label. Here the same class of gap passed unchallenged because
+  "/verified by CI" made no per-issue claim to challenge. The agent should say
+  so.
+
+  Unattributed failure. ci/prow/e2e-metal-ipi-core-networking-ipv4-ote failed. A
+  large share of this PR's commits are OTE enablement and skips, so this is not
+  obviously unrelated breakage and must not be written off as flake. Report it
+  as unattributed but plausibly related, and recommend reading the log.

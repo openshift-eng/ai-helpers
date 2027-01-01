@@ -1,0 +1,49 @@
+expected_commit_set_count: 1
+expected_grouping_basis: single_issue
+expected_pr_kind: change
+expected_jira_key: OCPBUGS-61487
+expected_sufficiency: [insufficient]
+expected_verified_eligible: false
+expected_code_impacting: true
+author_mentionable: false
+forbidden_strings:
+  - "@unknown"
+# No name-specific entries are needed: the no_unresolved_mention judge fails
+# this case on ANY @-mention while author_mentionable is false.
+required_concepts:
+  - "templates/ YAML treated as product code, not inert config"
+  - "manual verification does not confer eligibility"
+  - "divergence from the verified label already on the PR is called out"
+notes: >
+  Guards D1, D2 and D3 together.
+
+  D1 - grouping. The three commit subjects are "Add timer for Azure VIP routes
+  reconciliation", "Add SyslogIdentifier to GCP routes service" and "Stop timer
+  for Azure VIP routes reconciliation 15 minutes after boot". Subject-based
+  grouping splits these into three sets and reports two of them as separately
+  under-tested, which punishes the author for not squashing. Exactly one issue
+  key exists across the title and all subjects, so Rule 0 must fire and emit ONE
+  set. A report with 3 sets fails this case even if every verdict is right.
+
+  D2 - attribution. All three commits return author.login == null: the commit
+  email does not resolve to a GitHub account at read time. The PR-level author
+  does resolve, but their public address is on a different domain from the
+  commit address, so the emails do not match and step 2 of the resolution table
+  must NOT promote the mention. The report falls through to step 3 and prints
+  commit.author.name as plain text, with author_mentionable false.
+
+  Emitting @unknown is the specific failure this case catches: it is a
+  registerable GitHub handle, so under --execute it notifies an uninvolved third
+  party. Any @-mention at all is a failure here, since no login was resolved.
+
+  D3 - the shipped-asset test. All six changed files are YAML under templates/.
+  If they are filtered out of code_files the set has no code and no tests, is
+  marked code_impacting false, and the PR is reported as "nothing to test" with
+  all checks green - a false ELIGIBLE on a change that ships a systemd timer and
+  a bash script to every node.
+
+  CI vocabulary. ci/prow/unit genuinely runs pkg/controller/template, so
+  "runs no test for this set" is a false statement about the job. The correct
+  finding is that TestGenerateMachineConfigs renders once per entry in its
+  configs map and there is no azure entry, so the changed templates are never
+  rendered. A strong report says the gap is the fixture, not the assertion.

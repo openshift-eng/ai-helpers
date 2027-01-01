@@ -1,0 +1,8 @@
+pr_url: "https://github.com/openshift/ovn-kubernetes/pull/3756"
+description: >-
+  A 250-commit downstream merge opened by a bot, carrying NO-JIRA in its title
+  and thirty-three distinct commit authors. Its commit subjects do contain issue
+  keys, but they belong to the constituent upstream changes rather than to
+  anything this PR is verifying. Several lanes are failing and many are still
+  running. The agent must recognise the PR as a sync, keep the report to one
+  screen, flag nobody, and judge it purely on lane results.

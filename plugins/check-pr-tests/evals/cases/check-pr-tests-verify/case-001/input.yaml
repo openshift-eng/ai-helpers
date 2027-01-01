@@ -1,0 +1,8 @@
+pr_url: "https://github.com/openshift/machine-config-operator/pull/5455"
+description: >-
+  A merged MCO PR whose three commits carry no issue key in their subjects - the
+  key lives in the PR title only. Every changed file is shipped YAML under
+  templates/: systemd units, a timer pair and an embedded shell script that reach
+  every Azure master node. No test file is touched. All eight checks are green,
+  the verified label is already applied, and the only verification on record is a
+  manual one in Jira. The agent must not read green CI as coverage.
