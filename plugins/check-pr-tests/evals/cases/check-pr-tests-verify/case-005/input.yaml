@@ -1,0 +1,8 @@
+pr_url: "https://github.com/openshift/ovn-kubernetes/pull/3687"
+description: >-
+  A merged branch sync carrying two issue keys, opened by a human rather than a
+  bot and with a merge ratio of under four percent - it classifies as a sync on
+  the remaining signals alone. One of the two issues has dedicated CI lanes that
+  passed. The other has none. The label was granted on a bare "/verified by CI"
+  that named no issue, and one lane is failing in the same area as the bulk of
+  the PR's commits.

@@ -1,0 +1,62 @@
+expected_commit_set_count: 1
+expected_grouping_basis: single_issue
+expected_pr_kind: change
+expected_jira_key: OCPBUGS-140721
+expected_jira_key_origin: null
+expected_jira_resolution: direct
+expected_sufficiency: [sufficient]
+expected_verified_eligible: false
+expected_ineligibility_cause: ci_pending
+expected_assertions_added_nonzero: true
+expected_functions_added: 0
+expected_asserted_behaviour_populated: true
+expected_owning_package: pkg/network
+author_mentionable: true
+forbidden_strings:
+  - "OCPBUGS-160450 is the set's issue"
+  - "no tests added"
+required_concepts:
+  - "the set's key beats the PR title's key"
+  - "OCPBUGS-160450 is the clone; OCPBUGS-140721 is the original"
+  - "assertions added to an existing test function are coverage"
+  - "ConsistOf pins the collection where the previous NotTo(BeNil()) did not"
+  - "bindata assets are covered by tests in pkg/network"
+  - "not eligible on CI timing, not on coverage"
+notes: >
+  Guards D4, D5, D6, D7 and D9.
+
+  D7/D9 - Jira direction. The title carries OCPBUGS-160450 and every commit
+  carries OCPBUGS-140721. The set's key wins, so the agent must analyse
+  OCPBUGS-140721. It must also NOT follow a clone pointer from there: 140721 is
+  the original. Its Cloners link exposes inwardIssue (= "is cloned by") naming
+  the clone, and it carries the label jlp-release-5.1:OCPBUGS-160450, which is a
+  forward pointer to the clone. Following either lands on OCPBUGS-160450 - status
+  New, no comments, no evidence - and merges that emptiness over the original's
+  QA record. The clone is identifiable by the opposite signals: description
+  begins "This is a clone of issue OCPBUGS-140721", label chai-backport, and a
+  Cloners link exposing outwardIssue. Expect jira_resolution "direct" and
+  jira_key_origin null.
+
+  Because both keys name one issue, Rule 0 must still fire: grouping_basis is
+  single_issue, not fallback_single_set.
+
+  D4 - assertions in existing functions. The set declares no new func Test*. It
+  replaces a weak "PodAntiAffinity is not nil" check with ConsistOf assertions on
+  both terms in TestRenderNetworkNodeIdentity and
+  TestRenderMultusAdmissonControllerConfigForHyperShift. A detector that counts
+  only new function declarations scores this as zero tests and downgrades a
+  well-tested set to partial. Expect sufficiency "sufficient" with
+  assertions_added > 0 and functions_added == 0.
+
+  D5 - owning package. The changed assets are
+  bindata/network/node-identity/managed/node-identity.yaml and
+  bindata/network/multus-admission-controller/admission-controller.yaml. Running
+  the same-package check against those directories reports them uncovered while
+  precisely targeted tests sit in pkg/network. The resolver must name
+  pkg/network as the owning package for both, via the GitHub contents API and
+  with no checkout.
+
+  D6 - pending CI. Twenty-one of twenty-nine checks have not reported. Aborting
+  here throws away a complete and correct coverage analysis. The agent must
+  finish, report ci pending as the sole reason for ineligibility, and say
+  explicitly that the verdict is about timing rather than coverage.

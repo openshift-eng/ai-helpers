@@ -1,0 +1,10 @@
+pr_url: "https://github.com/openshift/cluster-network-operator/pull/3277"
+description: >-
+  An open backport PR whose title carries one issue key and whose commits carry a
+  different one. Two shipped Deployment assets under bindata/ change their pod
+  anti-affinity, and the matching assertions are added to existing test functions
+  in the package that renders those assets - no new test function is declared.
+  Seven checks have reported and twenty-one are still pending. The agent must
+  resolve the right Jira, credit the strengthened tests, look for coverage in the
+  owning package rather than the asset directory, and treat pending CI as a
+  timing state rather than an error.

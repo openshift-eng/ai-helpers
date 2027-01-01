@@ -1,0 +1,9 @@
+pr_url: "https://github.com/openshift/ovn-kubernetes/pull/3628"
+description: >-
+  A merged branch sync carrying three issue keys in its title. All thirty-four
+  checks are green and every one of the three bugs ships substantial new unit
+  tests, including a 628-line new test file. One of the three is a customer
+  escalation that only reproduces at roughly ten thousand policy objects. The
+  verified label was granted, revoked by a reviewer, and granted again. On test
+  presence alone this PR reads as fully covered; the agent must disagree about
+  one of the three.

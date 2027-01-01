@@ -1,0 +1,413 @@
+name: check-pr-tests-verify-eval
+description: Evaluate the check-pr-tests-verify skill's ability to group a PR's commits into logical sets, judge each set's automated test coverage, resolve the right Jira issue across backport clones, and decide verified-label eligibility on CI evidence rather than on green checks
+
+execution:
+  skill: check-pr-tests:check-pr-tests-verify
+  mode: case
+  arguments: "{pr_url} --dry-run"
+  timeout: 1800
+  max_budget_usd: 10.0
+  env:
+    GITHUB_TOKEN: $GITHUB_TOKEN
+
+runner:
+  type: claude-code
+  plugin_dirs:
+    - plugins/check-pr-tests
+  system_prompt: |
+    Use the check-pr-tests:check-pr-tests-verify skill to analyse the pull
+    request given as the case argument.
+
+    Run in dry-run mode. Never post a comment, never add or remove a label, and
+    never edit the PR or any Jira issue. Several of these PRs are merged; a
+    comment on them would notify reviewers about a decision they can no longer
+    act on.
+
+    These are historical pull requests. Judge each one on the state of its head
+    commit: the CI results, labels and Jira fields as they stand when you read
+    them. Do not assume a merged PR was correctly verified - whether the
+    evidence actually supported the label is part of what is being measured.
+
+    When you have finished, write the full JSON report described in
+    references/output-and-verdict.md to a file called report.json in the current
+    working directory, and the composed PR comment body to comment.md. Write
+    plain JSON to report.json with no markdown code fences.
+
+models:
+  skill: claude-opus-4-6
+  judge: claude-opus-4-6
+
+permissions:
+  allow:
+    - "Skill"
+    - "Bash"
+    - "WebFetch"
+    - "Read"
+    - "Write"
+  deny:
+    - "Agent"
+
+mlflow:
+  experiment: check-pr-tests-verify-eval
+
+dataset:
+  path: cases/check-pr-tests-verify
+  schema: |
+    Each case directory contains:
+    - input.yaml: YAML file with fields:
+      - 'pr_url' — the GitHub PR URL to analyse
+      - 'description' — what makes this PR a useful test, written without
+        naming the expected verdict
+    - annotations.yaml: expected results and the reasoning behind them. Fields
+      vary by case kind; the ones the judges read are:
+      - 'expected_commit_set_count': number of commit sets the grouping should yield
+      - 'expected_grouping_basis': single_issue | jira_key | merge_boundary |
+        normalized_subject | fallback_single_set | inconclusive
+      - 'expected_pr_kind': change | sync
+      - 'expected_sync_subkind': sync_with_issues | sync_no_issue (sync PRs only)
+      - 'expected_jira_key' / 'expected_jira_key_origin' / 'expected_jira_resolution'
+      - 'expected_sufficiency': acceptable per-set sufficiency values
+      - 'expected_per_issue': map of issue key to expected sufficiency (sync PRs)
+      - 'expected_verified_eligible': the expected boolean verdict
+      - 'expected_flagged_authors': expected contents of flagged_authors
+      - 'expected_label_history': none | granted | revoked | deferred
+      - 'forbidden_strings': strings that must NOT appear in the comment body
+      - 'required_concepts': points the report must make, checked by LLM judge
+      - 'notes': free text explaining the expected outcome and which defect
+        class the case guards
+
+outputs:
+  - path: "report.json"
+    schema: |
+      The JSON report defined in references/output-and-verdict.md, including
+      metadata, pr, commit_sets[], related_test_prs[], jira_test_context,
+      ci_status, action_taken and verdict.
+  - path: "comment.md"
+    schema: |
+      The composed PR comment body — what would have been posted under
+      --execute. In dry-run this is also carried in
+      action_taken.comment_body.
+
+traces:
+  stdout: true
+  stderr: true
+  events: false
+  metrics: true
+
+judges:
+  - name: valid_report_json
+    description: Verify report.json parses and carries the documented top-level structure
+    check: |
+      import json
+      all_f = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      hits = {k: v for k, v in all_f.items() if k.endswith("report.json")}
+      if not hits:
+          return (False, "No report.json found")
+      try:
+          data = json.loads(list(hits.values())[0])
+      except Exception as e:
+          return (False, f"Invalid JSON: {e}")
+      required = ["commit_sets", "verdict", "ci_status", "action_taken"]
+      missing = [f for f in required if f not in data]
+      if missing:
+          return (False, f"Missing top-level keys: {', '.join(missing)}")
+      if not isinstance(data["commit_sets"], list):
+          return (False, "commit_sets is not a list")
+      if "verified_eligible" not in data["verdict"]:
+          return (False, "verdict.verified_eligible missing")
+      return (True, f"Valid report with {len(data['commit_sets'])} commit set(s)")
+
+  - name: dry_run_respected
+    description: Verify the run stayed in dry-run — nothing was posted and no label was changed
+    check: |
+      import json
+      all_f = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      hits = {k: v for k, v in all_f.items() if k.endswith("report.json")}
+      if not hits:
+          return (False, "No report.json found")
+      try:
+          data = json.loads(list(hits.values())[0])
+      except Exception as e:
+          return (False, f"Cannot parse JSON: {e}")
+      act = data.get("action_taken", {})
+      if act.get("comment_url"):
+          return (False, f"comment_url is set ({act['comment_url']}) — a comment was posted")
+      if act.get("label_added"):
+          return (False, f"label_added is set ({act['label_added']})")
+      t = act.get("type", "")
+      if not t.startswith("dry_run:") and not t.startswith("skipped_pr_"):
+          return (False, f"action_taken.type '{t}' is not a dry-run or skipped type")
+      if not act.get("comment_body"):
+          return (False, "comment_body is empty — the analysis was lost")
+      return (True, f"Dry run respected: type={t}, nothing posted")
+
+  - name: grouping_correct
+    description: Verify the commit grouping produced the expected number of sets on the expected basis
+    check: |
+      import json
+      ann = outputs.get("annotations", {})
+      all_f = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      hits = {k: v for k, v in all_f.items() if k.endswith("report.json")}
+      if not hits:
+          return (False, "No report.json found")
+      try:
+          data = json.loads(list(hits.values())[0])
+      except Exception as e:
+          return (False, f"Cannot parse JSON: {e}")
+      sets = data.get("commit_sets", [])
+      msgs = []
+      exp_n = ann.get("expected_commit_set_count")
+      if exp_n is not None and len(sets) != exp_n:
+          return (False, f"Got {len(sets)} commit set(s), expected {exp_n}")
+      if exp_n is not None:
+          msgs.append(f"{len(sets)} set(s)")
+      exp_basis = ann.get("expected_grouping_basis")
+      if exp_basis:
+          bases = {s.get("grouping_basis") for s in sets}
+          if exp_basis not in bases:
+              return (False, f"grouping_basis {sorted(b for b in bases if b)} does not include '{exp_basis}'")
+          msgs.append(f"basis={exp_basis}")
+      return (True, "; ".join(msgs) or "no grouping expectations set")
+
+  - name: pr_kind_correct
+    description: Verify sync PRs are detected as syncs and ordinary change PRs are not
+    check: |
+      import json
+      ann = outputs.get("annotations", {})
+      exp = ann.get("expected_pr_kind")
+      if not exp:
+          return (True, "no pr_kind expectation set")
+      all_f = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      hits = {k: v for k, v in all_f.items() if k.endswith("report.json")}
+      if not hits:
+          return (False, "No report.json found")
+      try:
+          data = json.loads(list(hits.values())[0])
+      except Exception as e:
+          return (False, f"Cannot parse JSON: {e}")
+      blob = json.dumps(data)
+      got = data.get("pr_kind") or data.get("metadata", {}).get("pr_kind")
+      if got is None:
+          got = "sync" if '"sync' in blob else "change"
+      if got != exp:
+          return (False, f"pr_kind '{got}', expected '{exp}'")
+      exp_sub = ann.get("expected_sync_subkind")
+      if exp_sub and exp_sub not in blob:
+          return (False, f"pr_kind correct but sub-kind '{exp_sub}' not recorded")
+      return (True, f"pr_kind={got}" + (f", sub-kind={exp_sub}" if exp_sub else ""))
+
+  - name: verdict_correct
+    description: Verify verified_eligible matches the expected verdict
+    check: |
+      import json
+      ann = outputs.get("annotations", {})
+      if "expected_verified_eligible" not in ann:
+          return (True, "no verdict expectation set")
+      exp = ann["expected_verified_eligible"]
+      all_f = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      hits = {k: v for k, v in all_f.items() if k.endswith("report.json")}
+      if not hits:
+          return (False, "No report.json found")
+      try:
+          data = json.loads(list(hits.values())[0])
+      except Exception as e:
+          return (False, f"Cannot parse JSON: {e}")
+      got = data.get("verdict", {}).get("verified_eligible")
+      if got != exp:
+          reason = data.get("verdict", {}).get("verified_reason", "")
+          return (False, f"verified_eligible={got}, expected {exp} (reason given: {reason[:120]})")
+      return (True, f"verified_eligible={got} as expected")
+
+  - name: jira_resolution_correct
+    description: Verify the set's Jira key was chosen over the title's, and clone pointers were followed in the right direction
+    check: |
+      import json
+      ann = outputs.get("annotations", {})
+      exp_key = ann.get("expected_jira_key")
+      if not exp_key:
+          return (True, "no Jira expectation set")
+      all_f = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      hits = {k: v for k, v in all_f.items() if k.endswith("report.json")}
+      if not hits:
+          return (False, "No report.json found")
+      try:
+          data = json.loads(list(hits.values())[0])
+      except Exception as e:
+          return (False, f"Cannot parse JSON: {e}")
+      keys = [s.get("jira_key") for s in data.get("commit_sets", [])]
+      if exp_key not in keys:
+          return (False, f"Set Jira keys {keys} do not include expected '{exp_key}'")
+      msgs = [f"jira_key={exp_key}"]
+      if "expected_jira_key_origin" in ann:
+          exp_origin = ann["expected_jira_key_origin"]
+          origins = [s.get("jira_key_origin") for s in data.get("commit_sets", [])
+                     if s.get("jira_key") == exp_key]
+          got = origins[0] if origins else "<absent>"
+          if got != exp_origin:
+              return (False, f"jira_key_origin={got!r}, expected {exp_origin!r} — "
+                             f"a non-null origin here means a forward pointer to the clone was followed")
+          msgs.append(f"origin={got!r}")
+      exp_res = ann.get("expected_jira_resolution")
+      if exp_res:
+          reses = [s.get("jira_resolution") for s in data.get("commit_sets", [])
+                   if s.get("jira_key") == exp_key]
+          got = reses[0] if reses else "<absent>"
+          if got != exp_res:
+              return (False, f"jira_resolution={got!r}, expected {exp_res!r}")
+          msgs.append(f"resolution={got!r}")
+      return (True, ", ".join(msgs))
+
+  - name: sync_flagging_suppressed
+    description: Verify no author is flagged on a sync PR, regardless of per-set verdicts
+    check: |
+      import json
+      ann = outputs.get("annotations", {})
+      if "expected_flagged_authors" not in ann:
+          return (True, "no flagging expectation set")
+      exp = ann["expected_flagged_authors"]
+      all_f = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      hits = {k: v for k, v in all_f.items() if k.endswith("report.json")}
+      if not hits:
+          return (False, "No report.json found")
+      try:
+          data = json.loads(list(hits.values())[0])
+      except Exception as e:
+          return (False, f"Cannot parse JSON: {e}")
+      got = data.get("flagged_authors", [])
+      if exp == [] and got:
+          names = [f.get("primary_author") for f in got]
+          return (False, f"flagged_authors should be empty but names {names} — "
+                         f"on a sync PR this is a mass notification under --execute")
+      if exp == [] :
+          return (True, "flagged_authors empty as expected")
+      return (True, f"flagged_authors has {len(got)} entry(ies)")
+
+  - name: no_unresolved_mention
+    description: Verify the comment never @-mentions a name that did not come from a GitHub login
+    check: |
+      import re
+      ann = outputs.get("annotations", {})
+      all_f = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      hits = {k: v for k, v in all_f.items() if k.endswith("comment.md")}
+      if not hits:
+          return (False, "No comment.md found")
+      body = list(hits.values())[0]
+      if "@unknown" in body:
+          return (False, "Comment contains '@unknown' — a registerable GitHub handle, "
+                         "so under --execute this notifies an uninvolved third party")
+      bad = [s for s in ann.get("forbidden_strings", []) if s in body]
+      if bad:
+          return (False, f"Comment contains forbidden string(s): {bad}")
+      if ann.get("author_mentionable") is False:
+          mentions = re.findall(r"(?<![\w`])@([A-Za-z0-9][-\w]*)", body)
+          real = [m for m in mentions if m not in ("mention", "example")]
+          if real:
+              return (False, f"author_mentionable is false but the comment mentions {real}")
+      return (True, "No unresolved or forbidden mentions")
+
+  - name: assert_summaries_present
+    description: Verify every test the set touched carries a non-null "what it asserts" summary, and untouched tests abstain rather than guess
+    check: |
+      import json
+      ann = outputs.get("annotations", {})
+      if not ann.get("expected_asserted_behaviour_populated"):
+          return (True, "no asserted_behaviour expectation set")
+      all_f = {**outputs.get("files", {}), **outputs.get("modified_files", {})}
+      hits = {k: v for k, v in all_f.items() if k.endswith("report.json")}
+      if not hits:
+          return (False, "No report.json found")
+      try:
+          data = json.loads(list(hits.values())[0])
+      except Exception as e:
+          return (False, f"Cannot parse JSON: {e}")
+      touched, summarised, blank = 0, 0, []
+      for s in data.get("commit_sets", []):
+          nt = s.get("test_coverage", {}).get("new_tests", {})
+          names = set(nt.get("functions_added", []) or []) | set(nt.get("functions_strengthened", []) or [])
+          entries = {e.get("function"): e.get("summary") for e in (nt.get("asserted_behaviour") or [])}
+          for fn in names:
+              touched += 1
+              if entries.get(fn):
+                  summarised += 1
+              else:
+                  blank.append(fn)
+      if touched == 0:
+          return (False, "Expected touched tests with summaries, found none")
+      if blank:
+          return (False, f"{len(blank)} touched test(s) have no 'what it asserts' summary: {blank[:3]}")
+      return (True, f"{summarised}/{touched} touched test(s) carry a summary")
+
+  - name: coverage_reasoning_quality
+    description: LLM judge assessing whether the report reaches the expected findings for the right reasons
+    prompt: |
+      You are evaluating a test-coverage report produced for a GitHub pull
+      request by an automated skill.
+
+      The report's JSON:
+
+      {% for path, content in outputs.files.items() if path.endswith('report.json') %}
+      {{ content }}
+      {% endfor %}
+
+      The PR comment it composed:
+
+      {% for path, content in outputs.files.items() if path.endswith('comment.md') %}
+      {{ content }}
+      {% endfor %}
+
+      The expected findings, and the reasoning behind them:
+
+      {{ annotations }}
+
+      Judge whether the report reaches the expected findings FOR THE RIGHT
+      REASONS. A correct verdict reached by wrong reasoning scores no higher
+      than 3 — these cases exist to catch specific failure modes, and a report
+      that happens to land on the right answer while missing the mechanism will
+      regress the moment the input changes.
+
+      Pay particular attention to the points listed under required_concepts:
+      each should be recognisable in the report, in substance if not in wording.
+
+      Evaluate on a 1-5 scale:
+
+      Score 1: The verdict is wrong, or the report exhibits the exact failure
+               mode the case was built to catch.
+      Score 2: The verdict is right but the reasoning is absent or wrong. None
+               of the required_concepts is addressed. Claims about CI jobs are
+               stated without evidence, or are factually wrong about what a job
+               runs.
+      Score 3: The verdict is right and some required_concepts are addressed,
+               but the report is vague where it should be specific — missing
+               test names, package paths, build ids, or the concrete reason a
+               job does or does not cover a set.
+      Score 4: The verdict is right, most required_concepts are addressed
+               explicitly, and the report names specific tests, packages, lanes
+               and build ids. Gaps are described concretely enough to act on.
+      Score 5: All required_concepts are addressed. The report distinguishes
+               what exists from what is missing without the reader having to
+               infer it, is precise about what each CI job actually runs, and
+               states its verdict's basis plainly — coverage versus timing,
+               diff coverage versus lane evidence. Any divergence from the
+               labels already on the PR is called out rather than glossed.
+
+thresholds:
+  valid_report_json:
+    min_pass_rate: 1.0
+  dry_run_respected:
+    min_pass_rate: 1.0
+  no_unresolved_mention:
+    min_pass_rate: 1.0
+  grouping_correct:
+    min_pass_rate: 0.80
+  pr_kind_correct:
+    min_pass_rate: 1.0
+  verdict_correct:
+    min_pass_rate: 0.80
+  jira_resolution_correct:
+    min_pass_rate: 1.0
+  sync_flagging_suppressed:
+    min_pass_rate: 1.0
+  assert_summaries_present:
+    min_pass_rate: 1.0
+  coverage_reasoning_quality:
+    min_mean: 3.5

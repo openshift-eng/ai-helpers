@@ -63,3 +63,17 @@ evals:
   - plugins/openshift-developer/skills/address-ci-failures
   - plugins/openshift-developer/skills/has-review-work/scripts
   - plugins/ci/skills/prow-job-analysis/references/flaky-test-identification.md
+
+- config: plugins/check-pr-tests/evals/eval-check-pr-tests-verify.yaml
+  eval_cases_dir: plugins/check-pr-tests/evals/cases/check-pr-tests-verify
+  run: pr
+  # Three at a time, not five: every case drives the same GitHub REST API hard
+  # (commits, per-commit files, patches, contents, checks, timeline) and five
+  # concurrent agents on one credential invite secondary rate limiting.
+  parallelism: 3
+  max_turns: 120
+  triggers:
+  - plugins/check-pr-tests/evals/eval-check-pr-tests-verify.yaml
+  - plugins/check-pr-tests/evals/cases/check-pr-tests-verify
+  - plugins/check-pr-tests/skills/check-pr-tests-verify
+  - plugins/check-pr-tests/commands/check-pr-tests-verify.md
